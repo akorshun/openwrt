@@ -91,6 +91,11 @@ jobs:
           # deep enough to reach the W1700K DTS from before the common dtsi
           fetch-depth: 50
 
+      - name: Test Gemtek factory scanners
+        run: |
+          sh -n target/linux/airoha/an7581/base-files/lib/upgrade/platform.sh
+          sh target/linux/airoha/an7581/tests/test-gemtek-factory.sh
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
