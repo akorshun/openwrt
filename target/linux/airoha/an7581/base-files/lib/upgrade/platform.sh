@@ -76,6 +76,20 @@ gemtek_find_eeprom() {
 	[ "$count" -eq 1 ]
 }
 
+# rootfs_data normally takes every LEB left after sysupgrade. Reclaim one for
+# the factory volume when it is missing entirely, not just empty.
+gemtek_make_factory_space() {
+	local ubidev="$1" vol reserved leb
+
+	[ "$(cat "/sys/class/ubi/$ubidev/avail_eraseblocks")" -eq 0 ] || return 0
+	vol="$(nand_find_volume "$ubidev" rootfs_data)"
+	[ -n "$vol" ] || return 1
+	reserved="$(cat "/sys/class/ubi/$vol/reserved_ebs")"
+	[ "$reserved" -gt 1 ] || return 1
+	leb="$(cat "/sys/class/ubi/$ubidev/eraseblock_size")"
+	ubirsvol "/dev/$ubidev" -n "${vol##*_}" -s $(((reserved - 1) * leb))
+}
+
 # The factory volume (MT7996 EEPROM and the MAC addresses) is built from the
 # vendor partition, which the install leaves untouched. Rebuild it when it is
 # missing or empty, as after the chainloader formatted the ubi partition.
@@ -178,6 +192,11 @@ gemtek_prepare_factory() {
 			return 0
 		fi
 		vol=
+	fi
+	if ! gemtek_make_factory_space "$ubidev"; then
+		v "factory: no free eraseblock for the volume, not rebuilding"
+		rm -f "$blob"
+		return 0
 	fi
 	if ! ubimkvol "/dev/$ubidev" -N factory -t static -s $((0x10000)); then
 		v "factory: cannot create the volume, not rebuilding"

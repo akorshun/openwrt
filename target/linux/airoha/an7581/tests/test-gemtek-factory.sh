@@ -98,4 +98,27 @@ if gemtek_find_eeprom "$VENDOR" "$EBS" "$SIZE"; then
 fi
 echo 'PASS ambiguous EEPROM rejected'
 
+AVAIL=0
+cat() {
+	case "$1" in
+	/sys/class/ubi/ubi0/avail_eraseblocks) echo "$AVAIL" ;;
+	/sys/class/ubi/ubi0/eraseblock_size) echo 126976 ;;
+	/sys/class/ubi/ubi0_5/reserved_ebs) echo 3221 ;;
+	*) command cat "$@" ;;
+	esac
+}
+nand_find_volume() { echo ubi0_5; }
+ubirsvol() { echo "$*" > "$WORK/ubirsvol.args"; }
+
+gemtek_make_factory_space ubi0
+[ "$(cat "$WORK/ubirsvol.args")" = "/dev/ubi0 -n 5 -s $(((3221 - 1) * 126976))" ] \
+	|| fail 'factory space was not reclaimed from rootfs_data'
+echo 'PASS factory space reclaimed from rootfs_data'
+
+AVAIL=1
+rm -f "$WORK/ubirsvol.args"
+gemtek_make_factory_space ubi0
+[ ! -e "$WORK/ubirsvol.args" ] || fail 'rootfs_data resized although a free eraseblock existed'
+echo 'PASS free eraseblock used as is'
+
 echo 'all Gemtek factory scanner tests passed'
