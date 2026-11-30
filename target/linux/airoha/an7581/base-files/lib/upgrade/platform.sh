@@ -22,11 +22,65 @@ gemtek_mac_bytes() {
 	printf "$(echo "$1" | sed 's/^/\\x/;s/:/\\x/g')"
 }
 
+# NAND bad-block relocation can move the provisioned DSD and EEPROM by whole
+# erase blocks. Scan the vendor area instead of assuming fixed offsets.
+# Results are returned in the GEMTEK_DSD_* and GEMTEK_EEPROM_OFFSET globals.
+gemtek_scan_vendor() {
+	local mtd="$1" ebs="$2" size="$3"
+	local off dsd count=0
+
+	GEMTEK_DSD_OFFSET=-1
+	GEMTEK_DSD_DATA=
+	GEMTEK_DSD_WAN=
+	GEMTEK_DSD_LAN=
+	GEMTEK_DSD_FAN=
+	GEMTEK_DSD_SERIAL=
+
+	off=$((0x400000))
+	while [ "$off" -lt "$size" ]; do
+		dsd="$(dd if="$mtd" bs=4096 skip=$((off / 4096)) count=1 2>/dev/null | tr -c ' -~' '\n')"
+		if printf '%s\n' "$dsd" | grep -q '^wan_mac=' &&
+		   printf '%s\n' "$dsd" | grep -q '^lan_mac=' &&
+		   printf '%s\n' "$dsd" | grep -q '^fan_id=' &&
+		   printf '%s\n' "$dsd" | grep -q '^serial_number='; then
+			count=$((count + 1))
+			GEMTEK_DSD_OFFSET=$off
+			GEMTEK_DSD_DATA=$dsd
+		fi
+		off=$((off + ebs))
+	done
+
+	[ "$count" -eq 1 ] || return 1
+	GEMTEK_DSD_WAN="$(printf '%s\n' "$GEMTEK_DSD_DATA" | sed -n 's/^wan_mac=//p' | head -n 1)"
+	GEMTEK_DSD_LAN="$(printf '%s\n' "$GEMTEK_DSD_DATA" | sed -n 's/^lan_mac=//p' | head -n 1)"
+	GEMTEK_DSD_FAN="$(printf '%s\n' "$GEMTEK_DSD_DATA" | sed -n 's/^fan_id=//p' | head -n 1)"
+	GEMTEK_DSD_SERIAL="$(printf '%s\n' "$GEMTEK_DSD_DATA" | sed -n 's/^serial_number=//p' | head -n 1)"
+}
+
+gemtek_find_eeprom() {
+	local mtd="$1" ebs="$2" size="$3"
+	local off candidate count=0
+
+	GEMTEK_EEPROM_OFFSET=-1
+	off=$((0x400000))
+	while [ "$off" -lt "$size" ]; do
+		candidate=$((off + 0x5000))
+		if [ "$candidate" -lt "$size" ] &&
+		   [ "$(hexdump -v -s "$candidate" -n 2 -e '2/1 "%02x"' "$mtd" 2>/dev/null)" = "9079" ]; then
+			GEMTEK_EEPROM_OFFSET=$candidate
+			count=$((count + 1))
+		fi
+		off=$((off + ebs))
+	done
+
+	[ "$count" -eq 1 ]
+}
+
 # The factory volume (MT7996 EEPROM and the MAC addresses) is built from the
 # vendor partition, which the install leaves untouched. Rebuild it when it is
 # missing or empty, as after the chainloader formatted the ubi partition.
 gemtek_prepare_factory() {
-	local ubidev vol mtd dsd ebs off eeprom wan lan fan serial mac
+	local ubidev vol volid mtd mtd_name ebs size eeprom wan lan fan serial mac
 	local blob eeprom_blob
 
 	ubidev="$(nand_find_ubi ubi)" || return 0
@@ -36,12 +90,18 @@ gemtek_prepare_factory() {
 	mtd="$(find_mtd_index vendor)"
 	[ -n "$mtd" ] || return 0
 	mtd="/dev/mtd$mtd"
+	mtd_name=${mtd#/dev/}
+	ebs="$(cat "/sys/class/mtd/$mtd_name/erasesize")"
+	size="$(cat "/sys/class/mtd/$mtd_name/size")"
 
-	dsd="$(dd if="$mtd" bs=4096 skip=$((0x400000 / 4096)) count=1 2>/dev/null | tr -c ' -~' '\n')"
-	wan="$(echo "$dsd" | sed -n '/^wan_mac=/{s///p;q}')"
-	lan="$(echo "$dsd" | sed -n '/^lan_mac=/{s///p;q}')"
-	fan="$(echo "$dsd" | sed -n '/^fan_id=/{s///p;q}')"
-	serial="$(echo "$dsd" | sed -n '/^serial_number=/{s///p;q}')"
+	gemtek_scan_vendor "$mtd" "$ebs" "$size" || {
+		v "factory: no unique complete DSD in the vendor partition, not rebuilding"
+		return 0
+	}
+	wan=$GEMTEK_DSD_WAN
+	lan=$GEMTEK_DSD_LAN
+	fan=$GEMTEK_DSD_FAN
+	serial=$GEMTEK_DSD_SERIAL
 
 	case "$serial" in
 	XR1710G*) ;;
@@ -58,19 +118,11 @@ gemtek_prepare_factory() {
 		}
 	done
 
-	# The EEPROM is in the first good block from 0x405000.
-	ebs="$(cat /sys/class/mtd/${mtd#/dev/}/erasesize)"
-	for off in 0 1 2 3; do
-		off=$((0x405000 + off * ebs))
-		[ "$(hexdump -v -s "$off" -n 2 -e '2/1 "%02x"' "$mtd")" = "9079" ] && {
-			eeprom="$off"
-			break
-		}
-	done
-	[ -n "$eeprom" ] || {
-		v "factory: no EEPROM in the vendor partition, not rebuilding"
+	gemtek_find_eeprom "$mtd" "$ebs" "$size" || {
+		v "factory: no unique Wi-Fi EEPROM in the vendor partition, not rebuilding"
 		return 0
 	}
+	eeprom=$GEMTEK_EEPROM_OFFSET
 
 	# Build the image from fresh temporary files, so that a failed read can
 	# never fall back to a stale one. mktemp has to be present in the ramfs
@@ -115,12 +167,36 @@ gemtek_prepare_factory() {
 	fi
 	rm -f "$eeprom_blob"
 
-	[ -n "$vol" ] || {
-		ubimkvol "/dev/$ubidev" -N factory -t static -s $((0x10000)) && \
-			vol="$(nand_find_volume "$ubidev" factory)"
-	}
-	[ -n "$vol" ] && ubiupdatevol "/dev/$vol" "$blob" && \
-		v "factory: rebuilt from the vendor partition (WAN $wan, LAN $lan)"
+	# An empty static volume has data_bytes=0 and cannot be updated in place.
+	# Recreate it with the correct static size only after the new image has
+	# passed all read and validation checks.
+	if [ -n "$vol" ]; then
+		volid=${vol##*_}
+		if ! ubirmvol "/dev/$ubidev" -n "$volid"; then
+			v "factory: cannot remove the invalid volume, not rebuilding"
+			rm -f "$blob"
+			return 0
+		fi
+		vol=
+	fi
+	if ! ubimkvol "/dev/$ubidev" -N factory -t static -s $((0x10000)); then
+		v "factory: cannot create the volume, not rebuilding"
+		rm -f "$blob"
+		return 0
+	fi
+	vol="$(nand_find_volume "$ubidev" factory)"
+	if [ -z "$vol" ] || ! ubiupdatevol "/dev/$vol" "$blob"; then
+		v "factory: cannot write the volume, not rebuilding"
+		rm -f "$blob"
+		return 0
+	fi
+	if ! gemtek_factory_valid "/dev/$vol"; then
+		v "factory: rebuilt volume failed validation, not rebuilding"
+		rm -f "$blob"
+		return 0
+	fi
+
+	v "factory: rebuilt from DSD at $(printf '0x%x' "$GEMTEK_DSD_OFFSET") and EEPROM at $(printf '0x%x' "$eeprom") (WAN $wan, LAN $lan)"
 	rm -f "$blob"
 }
 
