@@ -19,7 +19,12 @@ gemtek_factory_valid() {
 }
 
 gemtek_mac_bytes() {
-	printf "$(echo "$1" | sed 's/^/\\x/;s/:/\\x/g')"
+	local mac="$1" b oct
+
+	for b in $(echo "$mac" | tr ':' ' '); do
+		oct="$(printf '%03o' "$((0x$b))")"
+		printf "\\$oct"
+	done
 }
 
 # NAND bad-block relocation can move the provisioned DSD and EEPROM by whole
@@ -51,10 +56,10 @@ gemtek_scan_vendor() {
 	done
 
 	[ "$count" -eq 1 ] || return 1
-	GEMTEK_DSD_WAN="$(printf '%s\n' "$GEMTEK_DSD_DATA" | sed -n 's/^wan_mac=//p' | head -n 1)"
-	GEMTEK_DSD_LAN="$(printf '%s\n' "$GEMTEK_DSD_DATA" | sed -n 's/^lan_mac=//p' | head -n 1)"
-	GEMTEK_DSD_FAN="$(printf '%s\n' "$GEMTEK_DSD_DATA" | sed -n 's/^fan_id=//p' | head -n 1)"
-	GEMTEK_DSD_SERIAL="$(printf '%s\n' "$GEMTEK_DSD_DATA" | sed -n 's/^serial_number=//p' | head -n 1)"
+	GEMTEK_DSD_WAN="$(printf '%s\n' "$GEMTEK_DSD_DATA" | sed -n '/^wan_mac=/{s///p;q}')"
+	GEMTEK_DSD_LAN="$(printf '%s\n' "$GEMTEK_DSD_DATA" | sed -n '/^lan_mac=/{s///p;q}')"
+	GEMTEK_DSD_FAN="$(printf '%s\n' "$GEMTEK_DSD_DATA" | sed -n '/^fan_id=/{s///p;q}')"
+	GEMTEK_DSD_SERIAL="$(printf '%s\n' "$GEMTEK_DSD_DATA" | sed -n '/^serial_number=/{s///p;q}')"
 }
 
 gemtek_find_eeprom() {
@@ -74,6 +79,20 @@ gemtek_find_eeprom() {
 	done
 
 	[ "$count" -eq 1 ]
+}
+
+# rootfs_data normally takes every LEB left after sysupgrade. Reclaim one for
+# the factory volume when it is missing entirely, not just empty.
+gemtek_make_factory_space() {
+	local ubidev="$1" vol reserved leb
+
+	[ "$(cat "/sys/class/ubi/$ubidev/avail_eraseblocks")" -eq 0 ] || return 0
+	vol="$(nand_find_volume "$ubidev" rootfs_data)"
+	[ -n "$vol" ] || return 1
+	reserved="$(cat "/sys/class/ubi/$vol/reserved_ebs")"
+	[ "$reserved" -gt 1 ] || return 1
+	leb="$(cat "/sys/class/ubi/$ubidev/eraseblock_size")"
+	ubirsvol "/dev/$ubidev" -n "${vol##*_}" -s $(((reserved - 1) * leb))
 }
 
 # The factory volume (MT7996 EEPROM and the MAC addresses) is built from the
@@ -179,6 +198,11 @@ gemtek_prepare_factory() {
 		fi
 		vol=
 	fi
+	if ! gemtek_make_factory_space "$ubidev"; then
+		v "factory: no free eraseblock for the volume, not rebuilding"
+		rm -f "$blob"
+		return 0
+	fi
 	if ! ubimkvol "/dev/$ubidev" -N factory -t static -s $((0x10000)); then
 		v "factory: cannot create the volume, not rebuilding"
 		rm -f "$blob"
@@ -191,7 +215,7 @@ gemtek_prepare_factory() {
 		return 0
 	fi
 	if ! gemtek_factory_valid "/dev/$vol"; then
-		v "factory: rebuilt volume failed validation, not rebuilding"
+		v "factory: rebuilt volume failed validation"
 		rm -f "$blob"
 		return 0
 	fi
