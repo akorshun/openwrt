@@ -115,6 +115,8 @@ jobs:
           cp -v "${TARGET_DIR}"/*gemtek_xr1710g* artifacts/
           cp -v "${TARGET_DIR}"/sha256sums artifacts/ 2>/dev/null || true
           cp -v "${TARGET_DIR}"/profiles.json artifacts/ 2>/dev/null || true
+          cp -v "${TARGET_DIR}"/*.buildinfo artifacts/ 2>/dev/null || true
+          cp -v "${TARGET_DIR}"/*.manifest artifacts/ 2>/dev/null || true
           cp -v .config artifacts/build.config
           ls -lh artifacts/
           ls artifacts/ | grep -q -- "${DEVICE}-squashfs-sysupgrade.itb"
@@ -146,6 +148,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: xr1710g-main-test-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
           name: Gemtek XR1710G main test (${{ github.run_number }})
           files: artifacts/*
           body_path: release-body.md
