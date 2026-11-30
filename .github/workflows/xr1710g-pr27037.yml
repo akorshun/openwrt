@@ -60,23 +60,6 @@ jobs:
             exit 1
           }
 
-      - name: Verify the disabled RTD2 channel is in the built DTB
-        run: |
-          dtb=$(find build_dir -name '*xr1710g*.dtb' | head -n 1)
-          if [ -z "$dtb" ]; then
-            echo '::error::no XR1710G DTB found'
-            find build_dir -name '*.dtb' | head -n 20
-            exit 1
-          fi
-          echo "DTB: $dtb"
-          dtc -I dtb -O dts "$dtb" > /tmp/xr1710g.dts
-          if ! sed -n '/channel@2/,/};/p' /tmp/xr1710g.dts | grep -q 'status = "disabled"'; then
-            echo '::error::channel@2 is not disabled in the DTB'
-            sed -n '/hwmon@2e/,/};/p' /tmp/xr1710g.dts
-            exit 1
-          fi
-          sed -n '/hwmon@2e/,/};/p' /tmp/xr1710g.dts
-
       - name: Upload images
         uses: actions/upload-artifact@v4
         with:
@@ -87,6 +70,25 @@ jobs:
             bin/targets/airoha/an7581/sha256sums
             bin/targets/airoha/an7581/profiles.json
             bin/targets/airoha/an7581/version.buildinfo
+
+      - name: Verify the disabled RTD2 channel is in the built kernel DTB
+        run: |
+          # The u-boot package also builds a DTB for this board from its own
+          # upstream copy of the device tree; only the kernel DTB matters here.
+          dtb=$(find build_dir -name '*xr1710g*.dtb' ! -path '*u-boot*' | head -n 1)
+          if [ -z "$dtb" ]; then
+            echo '::error::no kernel DTB for the XR1710G found'
+            find build_dir -name '*.dtb' ! -path '*u-boot*' | head -n 20
+            exit 1
+          fi
+          echo "DTB: $dtb"
+          dtc -I dtb -O dts "$dtb" > /tmp/xr1710g.dts
+          if ! sed -n '/channel@2/,/};/p' /tmp/xr1710g.dts | grep -q 'status = "disabled"'; then
+            echo '::error::channel@2 is not disabled in the kernel DTB'
+            sed -n '/hwmon@2e/,/};/p' /tmp/xr1710g.dts
+            exit 1
+          fi
+          sed -n '/hwmon@2e/,/};/p' /tmp/xr1710g.dts
 
       - name: Upload the build log on failure
         if: failure()
