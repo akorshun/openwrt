@@ -183,6 +183,7 @@ jobs:
           cp -v "${TARGET_DIR}"/*.manifest artifacts/ 2>/dev/null || true
           cp -v .config artifacts/build.config
           cp -v TESTING.md artifacts/TESTING.md
+          cp -v tester/log-*.sh artifacts/
           ls -lh artifacts/
           fail=0
           for d in "$DEVICE" "$W_DEVICE"; do
