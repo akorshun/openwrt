@@ -72,7 +72,7 @@ https://downloads.openwrt.org/snapshots/targets/airoha/an7581/ (на момен�
    ```sh
    cat /etc/openwrt_release; cat /etc/os-release; uname -a
    cat /proc/mtd
-   ubinfo -a; ubinfo -d 0 -n factory
+   ubinfo -a; ubinfo -d 0 -N factory
    ```
    и значения датчиков/вентилятора:
    ```sh
@@ -136,11 +136,11 @@ https://downloads.openwrt.org/snapshots/targets/airoha/an7581/ (на момен�
 
 ### PR #27056 — factory / DSD / EEPROM
 
-1. `ubinfo -d 0 -n factory` — том есть, тип `static`, ёмкость 64 KiB.
+1. `ubinfo -d 0 -N factory` — том есть, тип `static`, ёмкость 64 KiB.
    На XR1710G в `factory` лежат EEPROM и MAC.
 2. Хеш содержимого тома (сравните с «до»; у разных экземпляров хеш свой):
    ```sh
-   N=$(ubinfo -d 0 -n factory | awk -F: '/Volume ID/{gsub(/ /,"",$2); print $2}')
+   N=$(ubinfo -d 0 -N factory | awk '/Volume ID:/{print $3}')
    dd if=/dev/ubi0_$N bs=64k count=1 2>/dev/null | sha256sum
    ```
 3. MAC-адреса: `ip -br link`; `WAN` и `LAN` должны совпадать с DSD/наклейкой,
@@ -216,7 +216,7 @@ mkdir -p /tmp/testrun-after     # или /tmp/testrun-before в фазе A
   echo "=== BOARD ==="; cat /tmp/sysinfo/board_name; cat /tmp/sysinfo/model
   echo "=== VERSION ==="; cat /etc/openwrt_release; cat /etc/os-release; uname -a
   echo "=== MT D ==="; cat /proc/mtd
-  echo "=== UBI ==="; ubinfo -a; ubinfo -d 0 -n factory
+  echo "=== UBI ==="; ubinfo -a; ubinfo -d 0 -N factory
   echo "=== NET ==="; ip -br link; ip -br addr
   echo "=== HWMON ==="
   for d in /sys/class/hwmon/hwmon*; do
@@ -229,7 +229,7 @@ mkdir -p /tmp/testrun-after     # или /tmp/testrun-before в фазе A
   grep -aob 'wan_mac' "$V" | head -5
   dd if="$V" bs=512 skip=$((0x405000/512)) count=1 2>/dev/null | od -An -tx1 -N16
   dd if="$V" bs=512 skip=$((0x425000/512)) count=1 2>/dev/null | od -An -tx1 -N16
-  N=$(ubinfo -d 0 -n factory | awk -F: '/Volume ID/{gsub(/ /,"",$2); print $2}')
+  N=$(ubinfo -d 0 -N factory | awk '/Volume ID:/{print $3}')
   dd if=/dev/ubi0_$N bs=64k count=1 2>/dev/null | sha256sum
 } > /tmp/testrun-after/report.txt
 
@@ -277,7 +277,7 @@ During sysupgrade, console printed:
 eraseblock" messages).
 
 After boot:
-  ubinfo -d 0 -n factory: <paste>
+  ubinfo -d 0 -N factory: <paste>
   first 64 KiB sha256: <hash>
   ip -br link: <paste WAN/LAN MAC>
   WAN/LAN match the DSD/sticker: yes/no
