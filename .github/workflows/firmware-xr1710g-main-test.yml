@@ -39,6 +39,10 @@ jobs:
       - name: Test Gemtek factory scanners
         run: |
           sh -n target/linux/airoha/an7581/base-files/lib/upgrade/platform.sh
+          mkdir -p target/linux/airoha/an7581/tests
+          git fetch --depth 1 origin xr1710g-gemtek-factory-tests
+          git show FETCH_HEAD:target/linux/airoha/an7581/tests/test-gemtek-factory.sh \
+            > target/linux/airoha/an7581/tests/test-gemtek-factory.sh
           sh target/linux/airoha/an7581/tests/test-gemtek-factory.sh
 
       - name: Install build dependencies
