@@ -8,6 +8,9 @@ name: Build Gemtek 3-PR test (main)
 
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - 'xr1710g-3pr-build-*'
 
 permissions:
   contents: write
