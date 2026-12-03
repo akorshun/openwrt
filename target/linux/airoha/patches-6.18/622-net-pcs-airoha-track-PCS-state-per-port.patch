@@ -1,0 +1,112 @@
+From db578b4896cef72ffb0cad9e5b2254c4a89f0648 Mon Sep 17 00:00:00 2001
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Sun, 9 Aug 2026 00:00:00 +0800
+Subject: [PATCH] net: pcs: airoha: track PCS state per port
+
+Move the active phy_interface_t and initialization state from the shared
+PCS controller structure into struct airoha_pcs_port so multi-port PCS
+instances track each port independently. Skip redundant analog/digital
+bring-up when reconfiguring an already-initialized port in the same
+interface mode, and invalidate initialized state in pcs_pre_config().
+
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+Signed-off-by: Andrey Korshunov <razor1702@gmail.com>
+---
+ drivers/net/pcs/airoha/pcs-airoha-common.c | 33 +++++++++++++---------
+ drivers/net/pcs/airoha/pcs-airoha.h        |  3 +-
+ 2 files changed, 22 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/net/pcs/airoha/pcs-airoha-common.c b/drivers/net/pcs/airoha/pcs-airoha-common.c
+index bd9155cdb..c4139683c 100644
+--- a/drivers/net/pcs/airoha/pcs-airoha-common.c
++++ b/drivers/net/pcs/airoha/pcs-airoha-common.c
+@@ -573,26 +573,29 @@ static int airoha_pcs_config(struct phylink_pcs *pcs, unsigned int neg_mode,
+ 	struct airoha_pcs_priv *priv = port->priv;
+ 	const struct airoha_pcs_match_data *data;
+ 	struct airoha_pcs_maps *maps;
++	bool initialized;
+ 	int index = port->index;
+ 	u32 rate_adapt;
+ 	int ret;
+ 
+ 	maps = &priv->maps[port->index];
+-	priv->interface = interface;
+ 	data = priv->data;
++	initialized = port->initialized && port->interface == interface;
++
++	if (!initialized) {
++		/* Apply Analog and Digital configuration for PCS */
++		if (data->bringup) {
++			ret = data->bringup(priv, index, interface);
++			if (ret)
++				return ret;
++		}
+ 
+-	/* Apply Analog and Digital configuration for PCS */
+-	if (data->bringup) {
+-		ret = data->bringup(priv, index, interface);
+-		if (ret)
+-			return ret;
+-	}
+-
+-	/* Set final configuration for various modes */
+-	airoha_pcs_init(priv, index, interface);
++		/* Set final configuration for various modes */
++		airoha_pcs_init(priv, index, interface);
+ 
+-	/* Configure Interrupt for various modes */
+-	airoha_pcs_interrupt_init(priv, index, interface);
++		/* Configure Interrupt for various modes */
++		airoha_pcs_interrupt_init(priv, index, interface);
++	}
+ 
+ 	rate_adapt = AIROHA_PCS_HSGMII_RATE_ADAPT_RX_EN |
+ 		     AIROHA_PCS_HSGMII_RATE_ADAPT_TX_EN;
+@@ -777,6 +780,9 @@ static int airoha_pcs_config(struct phylink_pcs *pcs, unsigned int neg_mode,
+ 				AIROHA_PCS_XFI_TX_FC_EN | AIROHA_PCS_XFI_RX_FC_EN :
+ 				0);
+ 
++	port->interface = interface;
++	port->initialized = true;
++
+ 	return 0;
+ }
+ 
+@@ -788,7 +794,7 @@ static void airoha_pcs_an_restart(struct phylink_pcs *pcs)
+ 
+ 	maps = &priv->maps[port->index];
+ 
+-	switch (priv->interface) {
++	switch (port->interface) {
+ 	case PHY_INTERFACE_MODE_SGMII:
+ 	case PHY_INTERFACE_MODE_1000BASEX:
+ 	case PHY_INTERFACE_MODE_2500BASEX:
+@@ -957,6 +963,7 @@ static void airoha_pcs_pre_config(struct phylink_pcs *pcs,
+ 	struct airoha_pcs_maps *maps;
+ 
+ 	maps = &priv->maps[port->index];
++	port->initialized = false;
+ 
+ 	/* Select HSGMII or USXGMII in SCU regs */
+ 	airoha_pcs_setup_scu(priv, port->index, interface);
+diff --git a/drivers/net/pcs/airoha/pcs-airoha.h b/drivers/net/pcs/airoha/pcs-airoha.h
+index fa39c90a3..f0cf02600 100644
+--- a/drivers/net/pcs/airoha/pcs-airoha.h
++++ b/drivers/net/pcs/airoha/pcs-airoha.h
+@@ -1642,7 +1642,6 @@ struct airoha_pcs_maps {
+ struct airoha_pcs_priv {
+ 	struct device *dev;
+ 	const struct airoha_pcs_match_data *data;
+-	phy_interface_t interface;
+ 
+ 	struct airoha_pcs_port *ports;
+ 
+@@ -1665,6 +1664,8 @@ struct airoha_pcs_priv {
+ struct airoha_pcs_port {
+ 	struct airoha_pcs_priv *priv;
+ 	int index;
++	phy_interface_t interface;
++	bool initialized;
+ 
+ 	struct phylink_pcs pcs;
+ };
