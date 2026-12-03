@@ -570,6 +570,7 @@
 			reg = <0x0 0x1fb00000 0x0 0x970>;
 			#clock-cells = <1>;
 			#reset-cells = <1>;
+			#phy-cells = <1>;
 
 			airoha,chip-scu = <&chip_scu>;
 		};
@@ -596,9 +597,8 @@
 			compatible = "airoha,an7581-usb-phy";
 			reg = <0x0 0x1fac0000 0x0 0x10000>;
 
-			airoha,scu = <&scuclk>;
+			phys = <&scuclk AIROHA_SCU_SERDES_USB1>;
 			airoha,usb2-monitor-clk-sel = <1>;
-			airoha,serdes-port = <AIROHA_SCU_SERDES_USB1>;
 
 			#phy-cells = <1>;
 		};
@@ -619,9 +619,8 @@
 			compatible = "airoha,an7581-usb-phy";
 			reg = <0x0 0x1fae0000 0x0 0x10000>;
 
-			airoha,scu = <&scuclk>;
+			phys = <&scuclk AIROHA_SCU_SERDES_USB2>;
 			airoha,usb2-monitor-clk-sel = <2>;
-			airoha,serdes-port = <AIROHA_SCU_SERDES_USB2>;
 
 			#phy-cells = <1>;
 		};
