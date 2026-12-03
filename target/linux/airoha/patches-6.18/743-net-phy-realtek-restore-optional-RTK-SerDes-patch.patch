@@ -1,0 +1,113 @@
+From 37ed1e0d1d86bf1a6f02543836dbb28784a160c0 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Bal=C3=A1zs=20Triszka?= <info@balika011.hu>
+Date: Sat, 18 Oct 2025 18:13:28 +0200
+Subject: [PATCH] net: phy: realtek: restore optional RTK host SerDes tuning
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Restore opt-in support for the "realtek,patch-rtk-serdes" device-tree
+property on RTL826x PHYs, appending the two Realtek SDK host SerDes
+PSDS0 tuning writes (MMD 7.0x10 = 0x80aa, MMD 6.0x12 = 0x5078) after the
+firmware patch table without issuing a trailing DTE XS reset that would
+wipe firmware-programmed SerDes registers.
+
+On AN7581 boards with RTL8261BE 10GbE PHYs such as the Gemtek XR1710G,
+this host SerDes sequence is required for USXGMII partner word delivery
+and eliminates load-dependent retransmission stalls.
+
+Link: https://github.com/openwrt/openwrt/commit/46d81ac28caf2e0018089da921e9ae953f6dd3d2
+Signed-off-by: Balázs Triszka <info@balika011.hu>
+Co-developed-by: Yanghan Ye <yyh94306@gmail.com>
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+Signed-off-by: Andrey Korshunov <razor1702@gmail.com>
+---
+ drivers/net/phy/realtek/phy_patch_rtl826x.c | 32 +++++++++++++++++++--
+ drivers/net/phy/realtek/realtek.h           |  1 +
+ drivers/net/phy/realtek/realtek_main.c      |  2 ++
+ 3 files changed, 32 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/net/phy/realtek/phy_patch_rtl826x.c b/drivers/net/phy/realtek/phy_patch_rtl826x.c
+index e3e45b756..7bf10f061 100644
+--- a/drivers/net/phy/realtek/phy_patch_rtl826x.c
++++ b/drivers/net/phy/realtek/phy_patch_rtl826x.c
+@@ -230,7 +230,7 @@ static int rtl826x_phy_patch_db_init(struct phy_device *phydev, const char *fw_n
+ 	struct rtlgen_phy_patch_db *patch_db;
+ 	struct rtlgen_hwpatch *patches;
+ 	const struct firmware *fw;
+-	size_t count;
++	size_t count, extra_count, total_count;
+ 	int ret;
+ 
+ 	ret = request_firmware_direct(&fw, fw_name, dev);
+@@ -253,17 +253,43 @@ static int rtl826x_phy_patch_db_init(struct phy_device *phydev, const char *fw_n
+ 
+ 	patches = (struct rtlgen_hwpatch *)fw->data;
+ 	count = fw->size / sizeof(*patches);
++	extra_count = priv->patch_rtk_serdes ? 2 : 0;
++	if (check_add_overflow(count, extra_count, &total_count)) {
++		ret = -EOVERFLOW;
++		goto out;
++	}
+ 
+-	patch_db = devm_kzalloc(dev, struct_size(patch_db, conf, count), GFP_KERNEL);
++	patch_db = devm_kzalloc(dev, struct_size(patch_db, conf, total_count),
++				GFP_KERNEL);
+ 	if (!patch_db) {
+ 		ret = -ENOMEM;
+ 		goto out;
+ 	}
+ 
+-	patch_db->count = count;
++	patch_db->count = total_count;
+ 	patch_db->patch_op_exec = rtl826x_phy_patch_op;
+ 
+ 	memcpy(patch_db->conf, patches, flex_array_size(patch_db, conf, count));
++	if (priv->patch_rtk_serdes) {
++		patch_db->conf[count] = (struct rtlgen_hwpatch) {
++			.patch_op = RTK_PATCH_OP_PSDS0,
++			.portmask = 0xff,
++			.pagemmd = cpu_to_le16(0x07),
++			.addr = cpu_to_le16(0x10),
++			.msb = 15,
++			.lsb = 0,
++			.data = cpu_to_le16(0x80aa),
++		};
++		patch_db->conf[count + 1] = (struct rtlgen_hwpatch) {
++			.patch_op = RTK_PATCH_OP_PSDS0,
++			.portmask = 0xff,
++			.pagemmd = cpu_to_le16(0x06),
++			.addr = cpu_to_le16(0x12),
++			.msb = 15,
++			.lsb = 0,
++			.data = cpu_to_le16(0x5078),
++		};
++	}
+ 
+ 	priv->patch = patch_db;
+ 
+diff --git a/drivers/net/phy/realtek/realtek.h b/drivers/net/phy/realtek/realtek.h
+index c59089aca..6ec56d742 100644
+--- a/drivers/net/phy/realtek/realtek.h
++++ b/drivers/net/phy/realtek/realtek.h
+@@ -11,6 +11,7 @@
+ struct rtl826x_priv {
+ 	struct rtlgen_phy_patch_db *patch;
+ 	bool enable_pma_low_power:1;
++	bool patch_rtk_serdes:1;
+ 	struct phy_device *phydev;
+ 	struct delayed_work sds_work;
+ 	bool sds_work_disabled;
+diff --git a/drivers/net/phy/realtek/realtek_main.c b/drivers/net/phy/realtek/realtek_main.c
+index c461ccc03..7e8cc491d 100644
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -3351,6 +3351,8 @@ static int rtl826x_probe(struct phy_device *phydev)
+ 		return -ENOMEM;
+ 
+ 	priv->enable_pma_low_power = device_property_read_bool(dev, "realtek,enable-pma-low-power");
++	priv->patch_rtk_serdes =
++		device_property_read_bool(dev, "realtek,patch-rtk-serdes");
+ 	priv->phydev = phydev;
+ 	phydev->priv = priv;
+ 

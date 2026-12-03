@@ -1,0 +1,40 @@
+From 33534f63ff158c51ba719914966b2e1e1b85b169 Mon Sep 17 00:00:00 2001
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Sun, 11 Oct 2026 02:17:20 -0700
+Subject: [PATCH] net: phy: realtek: report actual RTL826x autonegotiated speed
+
+rtl826x_read_status() previously resolved speed and duplex solely from
+common link-partner advertisements, which fails to reflect hardware
+downshift when a 4-pair or high-speed link settles at a lower rate.
+
+Read MMD31 RTL_PHYSR (0xa434) when copper autonegotiation reports link
+up and decode the actual physical speed and duplex via
+rtlgen_decode_physr(), matching the RTL822x Clause 45 status path.
+
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+Signed-off-by: Andrey Korshunov <razor1702@gmail.com>
+---
+ drivers/net/phy/realtek/realtek_main.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/drivers/net/phy/realtek/realtek_main.c b/drivers/net/phy/realtek/realtek_main.c
+index 0e55c7bce..53ac2107c 100644
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -3619,6 +3619,16 @@ static int rtl826x_read_status(struct phy_device *phydev)
+ 			return ret;
+ 	}
+ 
++	if (phydev->link && phydev->autoneg == AUTONEG_ENABLE) {
++		/* Advertisement resolution does not reflect a downshifted link. */
++		status = phy_read_mmd(phydev, MDIO_MMD_VEND2,
++				      RTL822X_VND2_C22_REG(RTL_PHYSR));
++		if (status < 0)
++			return status;
++
++		rtlgen_decode_physr(phydev, status);
++	}
++
+ 	ret = genphy_c45_read_mdix(phydev);
+ 	if (ret)
+ 		return ret;

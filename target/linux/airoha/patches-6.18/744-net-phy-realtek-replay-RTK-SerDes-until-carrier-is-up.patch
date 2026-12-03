@@ -1,0 +1,287 @@
+From 4fc2322c305d45699d05bb20795a28bd66bbbc64 Mon Sep 17 00:00:00 2001
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Sun, 11 Oct 2026 10:05:00 -0700
+Subject: [PATCH] net: phy: realtek: replay RTK SerDes flow_s until carrier is
+ established
+
+When an RTL826x PHY completes copper autonegotiation on boards using
+"realtek,patch-rtk-serdes", the host USXGMII side may still miss the
+initial in-band link word or reset SerDes state across link transitions.
+
+Track copper autonegotiation edges on RTK-SerDes boards and replay the
+two PSDS0 flow_s writes once copper AN completes, retrying after a
+5-poll grace window while copper link stays up without netdev carrier.
+Keep this board-specific flow_s recovery mutually exclusive with the
+generic sds_work kick.
+
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+Signed-off-by: Andrey Korshunov <razor1702@gmail.com>
+---
+ drivers/net/phy/realtek/phy_patch_rtl826x.c |  30 +++++
+ drivers/net/phy/realtek/phy_patch_rtl826x.h |   1 +
+ drivers/net/phy/realtek/realtek.h           |  10 ++
+ drivers/net/phy/realtek/realtek_main.c      | 134 +++++++++++++++++++-
+ 4 files changed, 174 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/phy/realtek/phy_patch_rtl826x.c b/drivers/net/phy/realtek/phy_patch_rtl826x.c
+index 7bf10f061..24a87a1d4 100644
+--- a/drivers/net/phy/realtek/phy_patch_rtl826x.c
++++ b/drivers/net/phy/realtek/phy_patch_rtl826x.c
+@@ -117,6 +117,36 @@ static int rtl826x_phy_patch_sds_modify(struct phy_device *phydev, u32 sds_page,
+ 	return rtl826x_phy_patch_sds_set(phydev, sds_page, sds_reg, (ret & ~mask) | data);
+ }
+ 
++int rtl826x_phy_patch_rtk_serdes(struct phy_device *phydev)
++{
++	struct rtl826x_priv *priv = phydev->priv;
++	int ret;
++
++	if (!priv || !priv->patch_rtk_serdes)
++		return 0;
++
++	/* A value transition is intentional even when the final value already
++	 * matches. Keep 0x8003 active long enough for the Host AN state to
++	 * settle before restoring the tuned value. Do not reset the running
++	 * DTE XS.
++	 */
++	ret = rtl826x_phy_patch_sds_set(phydev, 0x07, 0x10, 0x8003);
++	if (ret < 0)
++		return ret;
++
++	usleep_range(10000, 12000);
++
++	ret = rtl826x_phy_patch_sds_set(phydev, 0x07, 0x10, 0x80aa);
++	if (ret < 0)
++		return ret;
++
++	ret = rtl826x_phy_patch_sds_set(phydev, 0x06, 0x12, 0x5078);
++	if (ret < 0)
++		return ret;
++
++	return 0;
++}
++
+ static int rtl826x_phy_patch_op(struct phy_device *phydev, const struct rtlgen_hwpatch *patch)
+ {
+ 	u32 mask = GENMASK(patch->msb, patch->lsb);
+diff --git a/drivers/net/phy/realtek/phy_patch_rtl826x.h b/drivers/net/phy/realtek/phy_patch_rtl826x.h
+index 4eac93625..b6d5af884 100644
+--- a/drivers/net/phy/realtek/phy_patch_rtl826x.h
++++ b/drivers/net/phy/realtek/phy_patch_rtl826x.h
+@@ -11,5 +11,6 @@ int rtl826x_phy_patch_sds_set(struct phy_device *phydev, u32 sds_page, u32 sds_r
+ 
+ int rtl8261n_phy_patch_db_init(struct phy_device *phydev);
+ int rtl8264b_phy_patch_db_init(struct phy_device *phydev);
++int rtl826x_phy_patch_rtk_serdes(struct phy_device *phydev);
+ 
+ #endif
+diff --git a/drivers/net/phy/realtek/realtek.h b/drivers/net/phy/realtek/realtek.h
+index 6ec56d742..616b46cd0 100644
+--- a/drivers/net/phy/realtek/realtek.h
++++ b/drivers/net/phy/realtek/realtek.h
+@@ -8,8 +8,18 @@
+ #include "phy_patch.h"
+ #include "phy_patch_rtl826x.h"
+ 
++enum rtl826x_rtk_serdes_state {
++	RTL826X_RTK_SERDES_IDLE,
++	RTL826X_RTK_SERDES_PULSE,
++	RTL826X_RTK_SERDES_RELEASE,
++	RTL826X_RTK_SERDES_CHECK_CARRIER,
++};
++
+ struct rtl826x_priv {
+ 	struct rtlgen_phy_patch_db *patch;
++	enum rtl826x_rtk_serdes_state rtk_serdes_state;
++	u32 rtk_serdes_pulse_count;
++	u8 rtk_serdes_carrier_polls;
+ 	bool enable_pma_low_power:1;
+ 	bool patch_rtk_serdes:1;
+ 	struct phy_device *phydev;
+diff --git a/drivers/net/phy/realtek/realtek_main.c b/drivers/net/phy/realtek/realtek_main.c
+index 7e8cc491d..0e55c7bce 100644
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -25,6 +25,9 @@
+ 
+ #include "realtek.h"
+ 
++/* Let the HZ-driven PCS poll observe the new in-band word before retrying. */
++#define RTL826X_RTK_SERDES_CARRIER_GRACE_POLLS	5
++
+ #define RTL8201F_IER				0x13
+ 
+ #define RTL8201F_ISR				0x1e
+@@ -3315,6 +3318,13 @@ static void rtl826x_link_change_notify(struct phy_device *phydev)
+ {
+ 	struct rtl826x_priv *priv = phydev->priv;
+ 
++	/* Opt-in boards recover through flow_s in read_status(). Do not race
++	 * that sequence with a reset through the same indirect SerDes window.
++	 * The property is fixed in probe, before this work can ever be queued.
++	 */
++	if (priv->patch_rtk_serdes)
++		return;
++
+ 	if (phydev->state != PHY_RUNNING) {
+ 		if (!priv->sds_work_disabled) {
+ 			disable_delayed_work(&priv->sds_work);
+@@ -3353,6 +3363,8 @@ static int rtl826x_probe(struct phy_device *phydev)
+ 	priv->enable_pma_low_power = device_property_read_bool(dev, "realtek,enable-pma-low-power");
+ 	priv->patch_rtk_serdes =
+ 		device_property_read_bool(dev, "realtek,patch-rtk-serdes");
++	if (priv->patch_rtk_serdes)
++		priv->rtk_serdes_state = RTL826X_RTK_SERDES_PULSE;
+ 	priv->phydev = phydev;
+ 	phydev->priv = priv;
+ 
+@@ -3510,11 +3522,17 @@ static int rtl825xb_get_features(struct phy_device *phydev)
+ 
+ static int rtl826x_config_aneg(struct phy_device *phydev)
+ {
++	struct rtl826x_priv *priv = phydev->priv;
+ 	bool changed = false;
+ 	u16 reg;
+ 	int ret;
+ 
+ 	phydev->mdix_ctrl = ETH_TP_MDI_AUTO;
++	if (priv && priv->patch_rtk_serdes) {
++		priv->rtk_serdes_state = RTL826X_RTK_SERDES_PULSE;
++		priv->rtk_serdes_pulse_count = 0;
++		priv->rtk_serdes_carrier_polls = 0;
++	}
+ 	if (phydev->autoneg == AUTONEG_DISABLE)
+ 		return genphy_c45_pma_setup_forced(phydev);
+ 
+@@ -3544,8 +3562,33 @@ static int rtl826x_config_aneg(struct phy_device *phydev)
+ 	return genphy_c45_check_and_restart_aneg(phydev, changed);
+ }
+ 
++static int rtl826x_rtk_serdes_pulse(struct phy_device *phydev)
++{
++	struct rtl826x_priv *priv = phydev->priv;
++	int ret;
++
++	ret = rtl826x_phy_patch_rtk_serdes(phydev);
++	if (ret < 0)
++		return ret;
++
++	priv->rtk_serdes_pulse_count++;
++	if (priv->rtk_serdes_pulse_count == 1)
++		phydev_info(phydev,
++			    "pulsed RTK SerDes flow_s 0x8003->0x80aa/0x5078 after copper AN\n");
++	else
++		phydev_dbg(phydev, "repeated RTK SerDes flow_s pulse %u\n",
++			   priv->rtk_serdes_pulse_count);
++
++	priv->rtk_serdes_state = RTL826X_RTK_SERDES_RELEASE;
++	priv->rtk_serdes_carrier_polls = 0;
++
++	return 0;
++}
++
+ static int rtl826x_read_status(struct phy_device *phydev)
+ {
++	struct rtl826x_priv *priv = phydev->priv;
++	bool aneg_done = phydev->autoneg == AUTONEG_DISABLE;
+ 	int status;
+ 	int ret;
+ 
+@@ -3576,7 +3619,96 @@ static int rtl826x_read_status(struct phy_device *phydev)
+ 			return ret;
+ 	}
+ 
+-	return genphy_c45_read_mdix(phydev);
++	ret = genphy_c45_read_mdix(phydev);
++	if (ret)
++		return ret;
++
++	if (!priv || !priv->patch_rtk_serdes)
++		return 0;
++
++	if (!aneg_done) {
++		ret = genphy_c45_aneg_done(phydev);
++		if (ret < 0)
++			return ret;
++		aneg_done = ret > 0;
++	}
++
++	phydev_dbg(phydev,
++		   "RTK status link=%u aneg_done=%u phy_state=%u rtk_state=%u attached=%s carrier=%d grace=%u\n",
++		   phydev->link, aneg_done, phydev->state,
++		   priv->rtk_serdes_state,
++		   phydev->attached_dev ? phydev->attached_dev->name : "<none>",
++		   phydev->attached_dev ? netif_carrier_ok(phydev->attached_dev) : -1,
++		   priv->rtk_serdes_carrier_polls);
++
++	if (!phydev->link) {
++		/* A flow_s pulse can make C45 report link down while AN restarts.
++		 * Keep the retry state across that interval. The initial pulse still
++		 * waits for a reported copper link, while a pending retry may consume
++		 * the carrier grace window even when the link is latched down.
++		 */
++		if (priv->rtk_serdes_state == RTL826X_RTK_SERDES_IDLE) {
++			priv->rtk_serdes_state = RTL826X_RTK_SERDES_PULSE;
++			priv->rtk_serdes_pulse_count = 0;
++			priv->rtk_serdes_carrier_polls = 0;
++		}
++
++		if (!aneg_done || priv->rtk_serdes_state == RTL826X_RTK_SERDES_PULSE) {
++			priv->rtk_serdes_carrier_polls = 0;
++			return 0;
++		}
++	}
++
++	if (priv->rtk_serdes_state == RTL826X_RTK_SERDES_IDLE) {
++		if (!phydev->attached_dev ||
++		    netif_carrier_ok(phydev->attached_dev))
++			return 0;
++
++		phydev_info(phydev,
++			    "netdev carrier lost with copper link up, restarting RTK SerDes\n");
++		priv->rtk_serdes_state = RTL826X_RTK_SERDES_PULSE;
++		priv->rtk_serdes_pulse_count = 0;
++		priv->rtk_serdes_carrier_polls = 0;
++	}
++
++	if (!aneg_done) {
++		phydev->link = false;
++		return 0;
++	}
++
++	switch (priv->rtk_serdes_state) {
++	case RTL826X_RTK_SERDES_PULSE:
++		return rtl826x_rtk_serdes_pulse(phydev);
++	case RTL826X_RTK_SERDES_RELEASE:
++		priv->rtk_serdes_state = RTL826X_RTK_SERDES_CHECK_CARRIER;
++		priv->rtk_serdes_carrier_polls = 0;
++		return 0;
++	case RTL826X_RTK_SERDES_CHECK_CARRIER:
++		if (!phydev->attached_dev) {
++			priv->rtk_serdes_state = RTL826X_RTK_SERDES_IDLE;
++			return 0;
++		}
++
++		if (netif_carrier_ok(phydev->attached_dev)) {
++			phydev_info(phydev,
++				    "RTK SerDes carrier recovered after %u flow_s pulse(s)\n",
++				    priv->rtk_serdes_pulse_count);
++			priv->rtk_serdes_state = RTL826X_RTK_SERDES_IDLE;
++			return 0;
++		}
++
++		if (priv->rtk_serdes_carrier_polls++ <
++		    RTL826X_RTK_SERDES_CARRIER_GRACE_POLLS)
++			return 0;
++
++		priv->rtk_serdes_carrier_polls = 0;
++
++		return rtl826x_rtk_serdes_pulse(phydev);
++	case RTL826X_RTK_SERDES_IDLE:
++		return 0;
++	}
++
++	return 0;
+ }
+ 
+ static int rtl826x_config_intr(struct phy_device *phydev)
