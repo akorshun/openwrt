@@ -1,0 +1,159 @@
+From 109f464f16abf72e4ece0e7677b5f4856b57362d Mon Sep 17 00:00:00 2001
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Fri, 14 Aug 2026 23:45:00 +0800
+Subject: [PATCH] PCI: mediatek-gen3: configure EN7581 link width and speed
+ before PERST
+
+On Airoha EN7581 and AN7583, endpoint reset (PERSTOUT) is released inside
+mtk_pcie_en7581_power_up(), before mtk_pcie_startup_port() programs RC
+mode, link width, and max-link-speed. As a result, endpoints train with
+reset-default width/speed capabilities instead of the requested DT link
+settings.
+
+Parse max-link-speed before power_up(), configure RC mode and link width
+on the primary MAC, and program the requested link speed on every active
+MAC lane while PERSTOUT is still asserted. Retain the startup_port()
+configuration so resume and standard MediaTek SoCs behave identically.
+
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+Signed-off-by: Andrey Korshunov <razor1702@gmail.com>
+---
+ drivers/pci/controller/pcie-mediatek-gen3.c | 81 +++++++++++++--------
+ 1 file changed, 49 insertions(+), 32 deletions(-)
+
+diff --git a/drivers/pci/controller/pcie-mediatek-gen3.c b/drivers/pci/controller/pcie-mediatek-gen3.c
+index 283839c8a..682ea32bd 100644
+--- a/drivers/pci/controller/pcie-mediatek-gen3.c
++++ b/drivers/pci/controller/pcie-mediatek-gen3.c
+@@ -411,42 +411,54 @@ static void mtk_pcie_enable_msi(struct mtk_gen3_pcie *pcie)
+ 	writel_relaxed(val, pcie->base + PCIE_INT_ENABLE_REG);
+ }
+ 
+-static int mtk_pcie_startup_port(struct mtk_gen3_pcie *pcie)
++static void mtk_pcie_configure_link_speed(struct mtk_gen3_pcie *pcie,
++					  void __iomem *base)
++{
++	u32 val;
++
++	if (!pcie->max_link_speed)
++		return;
++
++	val = readl_relaxed(base + PCIE_SETTING_REG);
++	val &= ~PCIE_SETTING_GEN_SUPPORT;
++	if (pcie->max_link_speed >= 2)
++		val |= FIELD_PREP(PCIE_SETTING_GEN_SUPPORT,
++				  GENMASK(pcie->max_link_speed - 2, 0));
++	writel_relaxed(val, base + PCIE_SETTING_REG);
++
++	val = readl_relaxed(base + PCIE_CONF_LINK2_CTL_STS);
++	val &= ~PCIE_CONF_LINK2_LCR2_LINK_SPEED;
++	val |= FIELD_PREP(PCIE_CONF_LINK2_LCR2_LINK_SPEED,
++			  pcie->max_link_speed);
++	writel_relaxed(val, base + PCIE_CONF_LINK2_CTL_STS);
++}
++
++static void mtk_pcie_configure_root_link(struct mtk_gen3_pcie *pcie)
+ {
+-	struct resource_entry *entry;
+-	struct pci_host_bridge *host = pci_host_bridge_from_priv(pcie);
+-	unsigned int table_index = 0;
+-	int err;
+ 	u32 val;
+ 
+-	/* Set as RC mode and set controller PCIe Gen speed restriction, if any */
+ 	val = readl_relaxed(pcie->base + PCIE_SETTING_REG);
+ 	val |= PCIE_RC_MODE;
+-	if (pcie->max_link_speed) {
+-		val &= ~PCIE_SETTING_GEN_SUPPORT;
+-
+-		/* Can enable link speed support only from Gen2 onwards */
+-		if (pcie->max_link_speed >= 2)
+-			val |= FIELD_PREP(PCIE_SETTING_GEN_SUPPORT,
+-					  GENMASK(pcie->max_link_speed - 2, 0));
+-	}
+ 	if (pcie->num_lanes) {
+ 		val &= ~PCIE_SETTING_LINK_WIDTH;
+-
+-		/* Zero means one lane, each bit activates x2/x4/x8/x16 */
+ 		if (pcie->num_lanes > 1)
+ 			val |= FIELD_PREP(PCIE_SETTING_LINK_WIDTH,
+ 					  GENMASK(fls(pcie->num_lanes >> 2), 0));
+ 	}
+ 	writel_relaxed(val, pcie->base + PCIE_SETTING_REG);
+ 
+-	/* Set Link Control 2 (LNKCTL2) speed restriction, if any */
+-	if (pcie->max_link_speed) {
+-		val = readl_relaxed(pcie->base + PCIE_CONF_LINK2_CTL_STS);
+-		val &= ~PCIE_CONF_LINK2_LCR2_LINK_SPEED;
+-		val |= FIELD_PREP(PCIE_CONF_LINK2_LCR2_LINK_SPEED, pcie->max_link_speed);
+-		writel_relaxed(val, pcie->base + PCIE_CONF_LINK2_CTL_STS);
+-	}
++	mtk_pcie_configure_link_speed(pcie, pcie->base);
++}
++
++static int mtk_pcie_startup_port(struct mtk_gen3_pcie *pcie)
++{
++	struct resource_entry *entry;
++	struct pci_host_bridge *host = pci_host_bridge_from_priv(pcie);
++	unsigned int table_index = 0;
++	int err;
++	u32 val;
++
++	mtk_pcie_configure_root_link(pcie);
+ 
+ 	/* If parameter is present, adjust SYS_CLK_RDY_TIME to avoid glitching */
+ 	if (pcie->soc->sys_clk_rdy_time_us) {
+@@ -1071,6 +1083,7 @@ static int mtk_pcie_en7581_power_up(struct mtk_gen3_pcie *pcie)
+ 	 * Wait is still needed for refclk to stabilize
+ 	 */
+ 	msleep(PCIE_T_PVPERL_MS);
++	mtk_pcie_configure_root_link(pcie);
+ 
+ 	/* Configure all the lines to the same EQ config */
+ 	for (i = 0; i < num_lanes; i++) {
+@@ -1079,6 +1092,8 @@ static int mtk_pcie_en7581_power_up(struct mtk_gen3_pcie *pcie)
+ 		if (i == 1)
+ 			base = pcie->sec_base;
+ 
++		mtk_pcie_configure_link_speed(pcie, base);
++
+ 		val = FIELD_PREP(PCIE_VAL_LN0_DOWNSTREAM, 0x47) |
+ 			FIELD_PREP(PCIE_VAL_LN1_DOWNSTREAM, 0x47) |
+ 			FIELD_PREP(PCIE_VAL_LN0_UPSTREAM, 0x41) |
+@@ -1209,7 +1224,11 @@ static int mtk_pcie_get_controller_max_link_speed(struct mtk_gen3_pcie *pcie)
+ 
+ static int mtk_pcie_setup(struct mtk_gen3_pcie *pcie)
+ {
+-	int err, max_speed;
++	int err, max_speed, requested_speed;
++
++	requested_speed = of_pci_get_max_link_speed(pcie->dev->of_node);
++	if (requested_speed > 0)
++		pcie->max_link_speed = requested_speed;
+ 
+ 	err = mtk_pcie_parse_port(pcie);
+ 	if (err)
+@@ -1227,17 +1246,15 @@ static int mtk_pcie_setup(struct mtk_gen3_pcie *pcie)
+ 	if (err)
+ 		return err;
+ 
+-	err = of_pci_get_max_link_speed(pcie->dev->of_node);
+-	if (err) {
++	if (requested_speed > 0) {
+ 		/* Get the maximum speed supported by the controller */
+ 		max_speed = mtk_pcie_get_controller_max_link_speed(pcie);
+ 
+-		/* Set max_link_speed only if the controller supports it */
+-		if (max_speed >= 0 && max_speed <= err) {
+-			pcie->max_link_speed = err;
+-			dev_info(pcie->dev,
+-				 "maximum controller link speed Gen%d, overriding to Gen%u",
+-				 max_speed, pcie->max_link_speed);
++		if (max_speed > 0 && max_speed < requested_speed) {
++			pcie->max_link_speed = max_speed;
++			dev_warn(pcie->dev,
++				 "limiting requested Gen%d link to controller Gen%d\n",
++				 requested_speed, max_speed);
+ 		}
+ 	}
+ 

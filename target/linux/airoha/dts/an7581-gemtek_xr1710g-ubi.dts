@@ -14,6 +14,26 @@
 };
 
 &en7581_pinctrl {
+	gpio-ranges = <&en7581_pinctrl 0 13 47>;
+
+	pcie0-rst-pins {
+		mux {
+			function = "pcie_reset";
+			groups = "pcie_reset0", "pcie_reset1";
+		};
+
+		conf {
+			pins = "pcie_reset0", "pcie_reset1";
+		};
+	};
+
+	pcie2-rst-pins {
+		mux {
+			function = "pcie_reset";
+			groups = "pcie_reset2";
+		};
+	};
+
 	/* The lan3/lan4 LEDs are driven by the internal switch PHYs */
 	gswp1_led0_pins: gswp1-led0-pins {
 		mux {
@@ -84,6 +104,16 @@
 	function = LED_FUNCTION_LAN;
 	function-enumerator = <4>;
 	active-low;
+};
+
+&pcie0 {
+	max-link-speed = <3>;
+};
+
+&pcie2 {
+	max-link-speed = <2>;
+	airoha,wait-for-pcie0-perst;
+	airoha,scu = <&scuclk>;
 };
 
 &phy5 {
