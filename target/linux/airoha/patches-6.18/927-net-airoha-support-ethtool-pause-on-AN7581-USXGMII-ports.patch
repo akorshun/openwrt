@@ -1,0 +1,60 @@
+From 312b861205ab8dd30182e234850958231c0dd502 Mon Sep 17 00:00:00 2001
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Sat, 7 Nov 2026 00:57:58 -0800
+Subject: [PATCH] net: airoha: support ethtool pause configuration on AN7581
+ USXGMII ports
+
+Wire phylink_ethtool_get_pauseparam() and phylink_ethtool_set_pauseparam()
+into airoha_ethtool_ops for direct AN7581 GDM2 and GDM4 NBQ0 USXGMII
+ports whose resolved flow-control settings are applied by the PCS.
+
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+Signed-off-by: Andrey Korshunov <razor1702@gmail.com>
+---
+ drivers/net/ethernet/airoha/airoha_eth.c | 28 ++++++++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index f0f8ac48f..598c8c5e6 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3807,11 +3807,39 @@ static const struct net_device_ops airoha_netdev_ops = {
+ 	.ndo_setup_tc		= airoha_dev_tc_setup,
+ };
+ 
++static void airoha_ethtool_get_pauseparam(struct net_device *netdev,
++					  struct ethtool_pauseparam *pause)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++
++	phylink_ethtool_get_pauseparam(dev->phylink, pause);
++}
++
++static int airoha_ethtool_set_pauseparam(struct net_device *netdev,
++					 struct ethtool_pauseparam *pause)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	struct phy_device *phydev = netdev->phydev;
++
++	/* Only these direct AN7581 USXGMII ports apply resolved pause in PCS.
++	 * Do not claim control of the internal switch link or another SoC.
++	 */
++	if (!airoha_is_7581(dev->eth) ||
++	    (dev->port->id != AIROHA_GDM2_IDX &&
++	     dev->port->id != AIROHA_GDM4_IDX) || dev->nbq || !phydev ||
++	    phydev->interface != PHY_INTERFACE_MODE_USXGMII)
++		return -EOPNOTSUPP;
++
++	return phylink_ethtool_set_pauseparam(dev->phylink, pause);
++}
++
+ static const struct ethtool_ops airoha_ethtool_ops = {
+ 	.get_drvinfo		= airoha_ethtool_get_drvinfo,
+ 	.get_sset_count		= airoha_ethtool_get_sset_count,
+ 	.get_strings		= airoha_ethtool_get_strings,
+ 	.get_ethtool_stats	= airoha_ethtool_get_stats,
++	.get_pauseparam		= airoha_ethtool_get_pauseparam,
++	.set_pauseparam		= airoha_ethtool_set_pauseparam,
+ 	.get_eth_mac_stats      = airoha_ethtool_get_mac_stats,
+ 	.get_rmon_stats		= airoha_ethtool_get_rmon_stats,
+ 	.get_link_ksettings	= airoha_ethtool_get_link_ksettings,
