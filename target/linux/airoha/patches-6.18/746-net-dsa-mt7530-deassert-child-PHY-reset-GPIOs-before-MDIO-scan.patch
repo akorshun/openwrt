@@ -1,0 +1,93 @@
+From 06a8f6602fc28c0dc44f85100b19129b828512c4 Mon Sep 17 00:00:00 2001
+From: Gilly <gilroyscott1970@gmail.com>
+Date: Mon, 31 Aug 2026 15:00:00 +0800
+Subject: [PATCH] net: dsa: mt7530: deassert child PHY reset GPIOs before MDIO
+ bus scan
+
+External Clause 45 PHYs (such as RTL8261BE on AN7581 boards) attached to
+the MT7530/AN7581 switch MDIO bus cannot answer PHY ID reads during
+of_mdiobus_register() while their active-low reset-gpios remain asserted
+by hardware or bootloader state, because phylib only acquires per-PHY
+reset GPIOs after reading the PHY ID.
+
+Temporarily acquire and deassert each child PHY's optional reset GPIO
+(honoring reset-deassert-us) before registering the MDIO bus, then
+release the descriptor so phylib can claim exclusive ownership during
+device registration. Propagate non-ENOENT errors such as -EPROBE_DEFER
+so MDIO scanning waits until the pinctrl/GPIO provider is ready.
+
+Signed-off-by: Gilly <gilroyscott1970@gmail.com>
+Co-developed-by: Yanghan Ye <yyh94306@gmail.com>
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+Signed-off-by: Andrey Korshunov <razor1702@gmail.com>
+---
+ drivers/net/dsa/mt7530.c | 49 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/drivers/net/dsa/mt7530.c b/drivers/net/dsa/mt7530.c
+index b2abb065d..f9ceddbb0 100644
+--- a/drivers/net/dsa/mt7530.c
++++ b/drivers/net/dsa/mt7530.c
+@@ -2365,6 +2365,49 @@ mt7530_free_mdio_irq(struct mt7530_priv *priv)
+ 	}
+ }
+ 
++static int
++mt7530_mdio_predeassert_phy_resets(struct device *dev, struct device_node *mnp)
++{
++	struct device_node *child;
++	u32 deassert_us;
++
++	for_each_available_child_of_node(mnp, child) {
++		struct gpio_desc *gpiod;
++		int ret;
++
++		gpiod = fwnode_gpiod_get_index(of_fwnode_handle(child),
++					       "reset", 0, GPIOD_OUT_LOW,
++					       "mt7530-mdio-scan");
++		if (IS_ERR(gpiod)) {
++			if (PTR_ERR(gpiod) == -ENOENT)
++				continue;
++
++			ret = dev_err_probe(dev, PTR_ERR(gpiod),
++					    "failed to pre-deassert reset for PHY %pOFn\n",
++					    child);
++			of_node_put(child);
++			return ret;
++		}
++
++		/* fwnode_gpiod_get_index with GPIOD_OUT_LOW already drove
++		 * the line low (deasserted, since reset-gpios in DTS is
++		 * GPIO_ACTIVE_LOW). Honour the declared settle time before
++		 * releasing so phylib can re-acquire the line for its own
++		 * probe-time reset cycle.
++		 */
++		if (of_property_read_u32(child, "reset-deassert-us",
++					 &deassert_us) == 0 && deassert_us)
++			fsleep(deassert_us);
++
++		gpiod_put(gpiod);
++
++		dev_dbg(dev, "pre-deasserted reset for PHY %pOFn\n",
++			child);
++	}
++
++	return 0;
++}
++
+ static int
+ mt7530_setup_mdio(struct mt7530_priv *priv)
+ {
+@@ -2402,6 +2445,12 @@ mt7530_setup_mdio(struct mt7530_priv *priv)
+ 	if (priv->irq_domain && !mnp)
+ 		mt7530_setup_mdio_irq(priv);
+ 
++	if (mnp) {
++		ret = mt7530_mdio_predeassert_phy_resets(dev, mnp);
++		if (ret)
++			goto out;
++	}
++
+ 	ret = devm_of_mdiobus_register(dev, bus, mnp);
+ 	if (ret) {
+ 		dev_err(dev, "failed to register MDIO bus: %d\n", ret);
