@@ -1,0 +1,31 @@
+From b58cc078e0f1b1bb4125ecd2838e0e0b2e493c1e Mon Sep 17 00:00:00 2001
+From: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
+Date: Mon, 30 Jun 2025 11:48:40 +0800
+Subject: [PATCH] netfilter: nft_flow_offload: add DEV_PATH_MTK_WDMA path
+
+Handle DEV_PATH_MTK_WDMA in nft_dev_path_info() so flows traversing
+MediaTek WED or Airoha NPU Wi-Fi offload paths are accepted and record
+the wireless interface source MAC address when not already set.
+
+Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
+Signed-off-by: Ryan Chen <rchen14b@gmail.com>
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+ net/netfilter/nf_flow_table_path.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/net/netfilter/nf_flow_table_path.c b/net/netfilter/nf_flow_table_path.c
+index 8ad85d652..99b95439e 100644
+--- a/net/netfilter/nf_flow_table_path.c
++++ b/net/netfilter/nf_flow_table_path.c
+@@ -233,6 +233,10 @@ static int nft_dev_path_info(const struct net_device_path_stack *stack,
+ 					    path->bridge.vlan_proto;
+ 			info->xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
+ 			break;
++		case DEV_PATH_MTK_WDMA:
++			if (is_zero_ether_addr(info->h_source))
++				memcpy(info->h_source, path->dev->dev_addr, ETH_ALEN);
++			break;
+ 		default:
+ 			return -1;
+ 		}

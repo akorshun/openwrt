@@ -1,0 +1,60 @@
+From 146c2542a99135746f615b934142af199ee8601a Mon Sep 17 00:00:00 2001
+From: Ryan Chen <rchen14b@gmail.com>
+Date: Fri, 20 Mar 2026 10:00:00 -0500
+Subject: [PATCH] netfilter: nft_flow_offload: add VLAN passthrough support
+
+When a VLAN-tagged packet traverses a bridge with VLAN filtering
+disabled (passthrough mode with bridge-nf-filter-vlan-tagged enabled),
+record the packet's VLAN tag in the forwarding encap info so hardware
+flow offload entries preserve the VLAN header.
+
+Signed-off-by: Ryan Chen <rchen14b@gmail.com>
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+ net/netfilter/nf_flow_table_path.c | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/net/netfilter/nf_flow_table_path.c b/net/netfilter/nf_flow_table_path.c
+index 99b95439e..69a7ae7e8 100644
+--- a/net/netfilter/nf_flow_table_path.c
++++ b/net/netfilter/nf_flow_table_path.c
+@@ -154,6 +154,31 @@ struct nft_forward_info {
+ 	enum flow_offload_xmit_type xmit_type;
+ };
+ 
++static int nft_fill_vlan_passthrough_info(const struct nft_pktinfo *pkt,
++					  struct nft_forward_info *info)
++{
++	struct net_bridge_port *port;
++	int ret = 0;
++
++	if (!skb_vlan_tag_present(pkt->skb))
++		return 0;
++
++	rcu_read_lock();
++	port = br_port_get_rcu(pkt->skb->dev);
++	if (port && !br_opt_get(port->br, BROPT_VLAN_ENABLED)) {
++		if (info->num_encaps >= NF_FLOW_TABLE_ENCAP_MAX) {
++			ret = -ENOENT;
++			goto out;
++		}
++		info->encap[info->num_encaps].id = skb_vlan_tag_get_id(pkt->skb);
++		info->encap[info->num_encaps].proto = pkt->skb->vlan_proto;
++		info->num_encaps++;
++	}
++out:
++	rcu_read_unlock();
++	return ret;
++}
++
+ static int nft_dev_path_info(const struct net_device_path_stack *stack,
+ 			     struct nft_forward_info *info,
+ 			     unsigned char *ha, struct nf_flowtable *flowtable)
+@@ -304,6 +329,7 @@ static int nft_dev_forward_path(const struct nft_pktinfo *pkt,
+ 	}
+ 
+ 	if (nft_dev_fill_forward_path(&ctx, route, dst, ct, dir, ha, &stack) < 0 ||
++	    nft_fill_vlan_passthrough_info(pkt, &info) < 0 ||
+ 	    nft_dev_path_info(&stack, &info, ha, &ft->data) < 0)
+ 		return -ENOENT;
+ 
