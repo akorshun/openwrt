@@ -1,0 +1,352 @@
+From 83a44a7eea63a121638da4ad80f9ef3081f70b43 Mon Sep 17 00:00:00 2001
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Sat, 10 Oct 2026 19:57:28 -0700
+Subject: [PATCH] net: airoha: npu: recover stalled cores and quiesce teardown
+
+The NPU watchdog currently captures a coredump and leaves the stalled
+RV32 core halted, wedging subsequent mailbox operations until system
+reboot.
+
+Port the core restart sequence from the Airoha SDK heartbeat monitor:
+- Preserve the enabled-core mask, set BIT(8 + core), set MIB0 to U32_MAX
+  when restarting core 0 so firmware preserves BSS/PLIC/timer state, and
+  trigger reboot twice with a 100 ms interval.
+- Serialize recovery with recovery_lock and an atomic recovering flag,
+  draining all per-core mailbox locks before rebooting and exposing
+  airoha_npu_recover() and airoha_npu_wait_recovery() to consumers.
+- Initialize per-core locks upfront, register watchdog/mailbox IRQs and
+  autocancelled work after mailbox allocation so devres unwinds them
+  before freeing DMA buffers, and gate recovery and mailbox submissions
+  during probe and remove via npu->stopping.
+
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+ drivers/net/ethernet/airoha/airoha_npu.c  | 180 ++++++++++++++++++----
+ include/linux/soc/airoha/airoha_offload.h |  19 +++
+ 2 files changed, 166 insertions(+), 33 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_npu.c b/drivers/net/ethernet/airoha/airoha_npu.c
+index 72918ba71..9d9f86a59 100644
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -190,6 +190,14 @@ static int __airoha_npu_send_msg(struct airoha_npu *npu, int func_id,
+ 	 * foe_commit under atomic context).
+ 	 */
+ 	spin_lock_bh(&core->lock);
++	if (READ_ONCE(npu->stopping)) {
++		ret = -ESHUTDOWN;
++		goto unlock;
++	}
++	if (atomic_read(&npu->recovering)) {
++		ret = -EAGAIN;
++		goto unlock;
++	}
+ 
+ 	memcpy(core->buf, data, len);
+ 
+@@ -211,6 +219,7 @@ static int __airoha_npu_send_msg(struct airoha_npu *npu, int func_id,
+ 	if (!ret && reply)
+ 		memcpy(reply, core->buf + len - reply_len, reply_len);
+ 
++unlock:
+ 	spin_unlock_bh(&core->lock);
+ 
+ 	return ret;
+@@ -318,6 +327,72 @@ static irqreturn_t airoha_npu_mbox_handler(int irq, void *npu_instance)
+ 	return IRQ_HANDLED;
+ }
+ 
++static int airoha_npu_restart_core(struct airoha_npu *npu, int core)
++{
++	int i, err = 0;
++	u32 val;
++
++	if (core < 0 || core >= ARRAY_SIZE(npu->cores))
++		return -EINVAL;
++
++	mutex_lock(&npu->recovery_lock);
++	if (npu->stopping) {
++		err = -ESHUTDOWN;
++		goto unlock;
++	}
++	atomic_set(&npu->recovering, 1);
++
++	/* Drain mailbox requests which passed the recovery check. */
++	for (i = 0; i < ARRAY_SIZE(npu->cores); i++) {
++		spin_lock_bh(&npu->cores[i].lock);
++		spin_unlock_bh(&npu->cores[i].lock);
++	}
++
++	err = regmap_read(npu->regmap, REG_CR_BOOT_CONFIG, &val);
++	if (err)
++		goto out;
++
++	val = (val & GENMASK(7, 0)) | BIT(8 + core);
++	for (i = 0; i < 2; i++) {
++		err = regmap_write(npu->regmap, REG_CR_BOOT_CONFIG, val);
++		if (!err && !core)
++			err = regmap_write(npu->regmap, REG_CR_NPU_MIB(0),
++					   U32_MAX);
++		if (!err)
++			err = regmap_write(npu->regmap, REG_CR_BOOT_TRIGGER, 2);
++		if (err)
++			break;
++
++		msleep(100);
++	}
++
++out:
++	npu->recovery_err = err;
++	atomic_set(&npu->recovering, 0);
++unlock:
++	mutex_unlock(&npu->recovery_lock);
++
++	return err;
++}
++
++int airoha_npu_recover(struct airoha_npu *npu)
++{
++	return airoha_npu_restart_core(npu, 0);
++}
++EXPORT_SYMBOL_GPL(airoha_npu_recover);
++
++int airoha_npu_wait_recovery(struct airoha_npu *npu)
++{
++	int err;
++
++	mutex_lock(&npu->recovery_lock);
++	err = npu->stopping ? -ESHUTDOWN : npu->recovery_err;
++	mutex_unlock(&npu->recovery_lock);
++
++	return err;
++}
++EXPORT_SYMBOL_GPL(airoha_npu_wait_recovery);
++
+ static void airoha_npu_wdt_work(struct work_struct *work)
+ {
+ 	struct airoha_npu_core *core;
+@@ -328,17 +403,23 @@ static void airoha_npu_wdt_work(struct work_struct *work)
+ 
+ 	core = container_of(work, struct airoha_npu_core, wdt_work);
+ 	npu = core->npu;
+-
+-	dump = vzalloc(NPU_DUMP_SIZE);
+-	if (!dump)
++	if (READ_ONCE(npu->stopping))
+ 		return;
+ 
+ 	c = core - &npu->cores[0];
+-	regmap_bulk_read(npu->regmap, REG_PC_DBG(c), val, ARRAY_SIZE(val));
+-	snprintf(dump, NPU_DUMP_SIZE, "PC: %08x SP: %08x LR: %08x\n",
+-		 val[0], val[1], val[2]);
++	dump = vzalloc(NPU_DUMP_SIZE);
++	if (dump) {
++		regmap_bulk_read(npu->regmap, REG_PC_DBG(c), val,
++				 ARRAY_SIZE(val));
++		snprintf(dump, NPU_DUMP_SIZE,
++			 "PC: %08x SP: %08x LR: %08x\n",
++			 val[0], val[1], val[2]);
++		dev_coredumpv(npu->dev, dump, NPU_DUMP_SIZE, GFP_KERNEL);
++	}
+ 
+-	dev_coredumpv(npu->dev, dump, NPU_DUMP_SIZE, GFP_KERNEL);
++	dev_warn(npu->dev, "restarting NPU core %d after watchdog timeout\n", c);
++	if (airoha_npu_restart_core(npu, c))
++		dev_err(npu->dev, "failed to restart NPU core %d\n", c);
+ }
+ 
+ static irqreturn_t airoha_npu_wdt_handler(int irq, void *core_instance)
+@@ -349,7 +430,8 @@ static irqreturn_t airoha_npu_wdt_handler(int irq, void *core_instance)
+ 	u32 val;
+ 
+ 	regmap_set_bits(npu->regmap, REG_WDT_TIMER_CTRL(c), WDT_INTR_MASK);
+-	if (!regmap_read(npu->regmap, REG_WDT_TIMER_CTRL(c), &val) &&
++	if (!READ_ONCE(npu->stopping) &&
++	    !regmap_read(npu->regmap, REG_WDT_TIMER_CTRL(c), &val) &&
+ 	    FIELD_GET(WDT_EN_MASK, val))
+ 		schedule_work(&core->wdt_work);
+ 
+@@ -737,6 +819,22 @@ static const struct regmap_config regmap_config = {
+ 	.disable_locking	= true,
+ };
+ 
++static void airoha_npu_stop_recovery(void *data)
++{
++	struct airoha_npu *npu = data;
++	int i;
++
++	mutex_lock(&npu->recovery_lock);
++	WRITE_ONCE(npu->stopping, true);
++
++	/* Drain mailbox requests before their buffers can be released. */
++	for (i = 0; i < ARRAY_SIZE(npu->cores); i++) {
++		spin_lock_bh(&npu->cores[i].lock);
++		spin_unlock_bh(&npu->cores[i].lock);
++	}
++	mutex_unlock(&npu->recovery_lock);
++}
++
+ static int airoha_npu_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -755,6 +853,13 @@ static int airoha_npu_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	npu->dev = dev;
++	mutex_init(&npu->recovery_lock);
++	atomic_set(&npu->recovering, 0);
++	npu->stopping = true;
++	for (i = 0; i < ARRAY_SIZE(npu->cores); i++) {
++		spin_lock_init(&npu->cores[i].lock);
++		npu->cores[i].npu = npu;
++	}
+ 	npu->ops.ppe_init = airoha_npu_ppe_init;
+ 	npu->ops.ppe_deinit = airoha_npu_ppe_deinit;
+ 	npu->ops.ppe_init_stats = airoha_npu_ppe_stats_setup;
+@@ -777,6 +882,33 @@ static int airoha_npu_probe(struct platform_device *pdev)
+ 	if (err)
+ 		return err;
+ 
++	/* wlan IRQ lines */
++	for (i = 0; i < ARRAY_SIZE(npu->irqs); i++) {
++		irq = platform_get_irq(pdev, i + ARRAY_SIZE(npu->cores) + 1);
++		if (irq < 0)
++			return irq;
++
++		npu->irqs[i] = irq;
++	}
++
++	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (err)
++		return err;
++
++	for (i = 0; i < ARRAY_SIZE(npu->cores); i++) {
++		struct airoha_npu_core *core = &npu->cores[i];
++
++		core->buf = dmam_alloc_coherent(dev, AIROHA_NPU_MBOX_SIZE,
++						&core->addr, GFP_KERNEL);
++		if (!core->buf)
++			return -ENOMEM;
++	}
++
++	err = devm_add_action_or_reset(dev, airoha_npu_stop_recovery, npu);
++	if (err)
++		return err;
++
++	/* Release IRQ producers and watchdog work before the mailbox buffers. */
+ 	irq = platform_get_irq(pdev, 0);
+ 	if (irq < 0)
+ 		return irq;
+@@ -789,9 +921,6 @@ static int airoha_npu_probe(struct platform_device *pdev)
+ 	for (i = 0; i < ARRAY_SIZE(npu->cores); i++) {
+ 		struct airoha_npu_core *core = &npu->cores[i];
+ 
+-		spin_lock_init(&core->lock);
+-		core->npu = npu;
+-
+ 		irq = platform_get_irq(pdev, i + 1);
+ 		if (irq < 0)
+ 			return irq;
+@@ -807,28 +936,6 @@ static int airoha_npu_probe(struct platform_device *pdev)
+ 			return err;
+ 	}
+ 
+-	/* wlan IRQ lines */
+-	for (i = 0; i < ARRAY_SIZE(npu->irqs); i++) {
+-		irq = platform_get_irq(pdev, i + ARRAY_SIZE(npu->cores) + 1);
+-		if (irq < 0)
+-			return irq;
+-
+-		npu->irqs[i] = irq;
+-	}
+-
+-	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+-	if (err)
+-		return err;
+-
+-	for (i = 0; i < ARRAY_SIZE(npu->cores); i++) {
+-		struct airoha_npu_core *core = &npu->cores[i];
+-
+-		core->buf = dmam_alloc_coherent(dev, AIROHA_NPU_MBOX_SIZE,
+-						&core->addr, GFP_KERNEL);
+-		if (!core->buf)
+-			return -ENOMEM;
+-	}
+-
+ 	err = airoha_npu_run_firmware(dev, base, &res);
+ 	if (err)
+ 		return err;
+@@ -849,6 +956,7 @@ static int airoha_npu_probe(struct platform_device *pdev)
+ 	regmap_write(npu->regmap, REG_CR_BOOT_CONFIG, 0xff);
+ 	regmap_write(npu->regmap, REG_CR_BOOT_TRIGGER, 0x1);
+ 	msleep(100);
++	WRITE_ONCE(npu->stopping, false);
+ 
+ 	if (!airoha_npu_wlan_msg_get(npu, 0, WLAN_FUNC_GET_WAIT_NPU_VERSION,
+ 				     &val, sizeof(val), GFP_KERNEL))
+@@ -860,8 +968,14 @@ static int airoha_npu_probe(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
++static void airoha_npu_remove(struct platform_device *pdev)
++{
++	airoha_npu_stop_recovery(platform_get_drvdata(pdev));
++}
++
+ static struct platform_driver airoha_npu_driver = {
+ 	.probe = airoha_npu_probe,
++	.remove = airoha_npu_remove,
+ 	.driver = {
+ 		.name = "airoha-npu",
+ 		.of_match_table = of_airoha_npu_match,
+diff --git a/include/linux/soc/airoha/airoha_offload.h b/include/linux/soc/airoha/airoha_offload.h
+index 16a988ad7..560311fb4 100644
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -6,6 +6,8 @@
+ #ifndef AIROHA_OFFLOAD_H
+ #define AIROHA_OFFLOAD_H
+ 
++#include <linux/atomic.h>
++#include <linux/mutex.h>
+ #include <linux/skbuff.h>
+ #include <linux/spinlock.h>
+ #include <linux/workqueue.h>
+@@ -167,6 +169,11 @@ struct airoha_npu {
+ #if (IS_BUILTIN(CONFIG_NET_AIROHA_NPU) || IS_MODULE(CONFIG_NET_AIROHA_NPU))
+ 	struct device *dev;
+ 	struct regmap *regmap;
++	/* serialize NPU core recovery */
++	struct mutex recovery_lock;
++	atomic_t recovering;
++	int recovery_err;
++	bool stopping;
+ 
+ 	struct airoha_npu_core {
+ 		struct airoha_npu *npu;
+@@ -214,6 +221,8 @@ struct airoha_npu {
+ #if (IS_BUILTIN(CONFIG_NET_AIROHA_NPU) || IS_MODULE(CONFIG_NET_AIROHA_NPU))
+ struct airoha_npu *airoha_npu_get(struct device *dev);
+ void airoha_npu_put(struct airoha_npu *npu);
++int airoha_npu_recover(struct airoha_npu *npu);
++int airoha_npu_wait_recovery(struct airoha_npu *npu);
+ 
+ static inline int airoha_npu_wlan_init_reserved_memory(struct airoha_npu *npu)
+ {
+@@ -271,6 +280,16 @@ static inline void airoha_npu_put(struct airoha_npu *npu)
+ {
+ }
+ 
++static inline int airoha_npu_recover(struct airoha_npu *npu)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int airoha_npu_wait_recovery(struct airoha_npu *npu)
++{
++	return -EOPNOTSUPP;
++}
++
+ static inline int airoha_npu_wlan_init_reserved_memory(struct airoha_npu *npu)
+ {
+ 	return -EOPNOTSUPP;

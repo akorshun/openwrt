@@ -1,0 +1,195 @@
+From a48ea4bdf55d6e057938e86220b3d51f36b7cb4d Mon Sep 17 00:00:00 2001
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Sun, 9 Aug 2026 23:23:55 +0800
+Subject: [PATCH] net: airoha: npu: allocate mailboxes from reserved low-DMA
+ pool
+
+The AN7581 NPU can only access DRAM up to 0xbfffffff, whereas a generic
+32-bit DMA mask on 2 GiB boards can place coherent allocations above
+that boundary, causing firmware mailbox commands to read inaccessible
+addresses and return zeroed replies.
+
+Bind the named "mbox" reserved shared-dma-pool region, validate that it
+is page-aligned, non-reusable, no-map, and below 0xbfffffff, allocate a
+4 KiB coherent mailbox buffer per core, and add DMA read/write barriers
+around mailbox command submission and completion.
+
+Fixes: 23290c7bc190 ("net: airoha: Introduce Airoha NPU support")
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+ drivers/net/ethernet/airoha/airoha_npu.c | 120 ++++++++++++++++++-----
+ 1 file changed, 98 insertions(+), 22 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_npu.c b/drivers/net/ethernet/airoha/airoha_npu.c
+index 9d9f86a59..208f49e46 100644
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -5,6 +5,9 @@
+  */
+ 
+ #include <linux/devcoredump.h>
++#include <linux/sizes.h>
++#include <linux/dma-direct.h>
++#include <linux/dma-mapping.h>
+ #include <linux/devm-helpers.h>
+ #include <linux/firmware.h>
+ #include <linux/platform_device.h>
+@@ -24,12 +27,8 @@
+ #define NPU_EN7581_FIRMWARE_RV32_MAX_SIZE	0x200000
+ #define NPU_EN7581_FIRMWARE_DATA_MAX_SIZE	0x10000
+ #define NPU_DUMP_SIZE				512
+-/*
+- * Mailbox DMA payload size. Covers sizeof(struct ppe_mbox_data) (28) and
+- * WLAN TLV messages (header + payload); largest in-tree WLAN payload today
+- * is 16 bytes (INODE_TXRX_REG_ADDR). Keep headroom for future commands.
+- */
+-#define AIROHA_NPU_MBOX_SIZE			256
++#define NPU_MBOX_SIZE				SZ_4K
++#define NPU_DMA_ADDR_MAX			0xbfffffffULL
+ 
+ #define REG_NPU_LOCAL_SRAM		0x0
+ 
+@@ -175,8 +174,8 @@ static int __airoha_npu_send_msg(struct airoha_npu *npu, int func_id,
+ 	u32 val, offset = 0;
+ 	int ret;
+ 
+-	if (len > AIROHA_NPU_MBOX_SIZE)
+-		return -EINVAL;
++	if ((size_t)len > NPU_MBOX_SIZE)
++		return -EMSGSIZE;
+ 
+ 	if (reply && reply_len > len)
+ 		return -EINVAL;
+@@ -200,6 +199,7 @@ static int __airoha_npu_send_msg(struct airoha_npu *npu, int func_id,
+ 	}
+ 
+ 	memcpy(core->buf, data, len);
++	dma_wmb();
+ 
+ 	regmap_write(npu->regmap, REG_CR_MBQ0_CTRL(0) + offset, core->addr);
+ 	regmap_write(npu->regmap, REG_CR_MBQ0_CTRL(1) + offset, len);
+@@ -212,12 +212,13 @@ static int __airoha_npu_send_msg(struct airoha_npu *npu, int func_id,
+ 					      REG_CR_MBQ0_CTRL(3) + offset,
+ 					      val, (val & MBOX_MSG_DONE),
+ 					      100, 100 * MSEC_PER_SEC);
+-	if (!ret && FIELD_GET(MBOX_MSG_STATUS, val) != NPU_MBOX_SUCCESS)
+-		ret = -EINVAL;
+-
+-	/* Copy the trailing reply_len bytes of the response. */
+-	if (!ret && reply)
+-		memcpy(reply, core->buf + len - reply_len, reply_len);
++	if (!ret) {
++		dma_rmb();
++		if (FIELD_GET(MBOX_MSG_STATUS, val) != NPU_MBOX_SUCCESS)
++			ret = -EINVAL;
++		else if (reply)
++			memcpy(reply, core->buf + len - reply_len, reply_len);
++	}
+ 
+ unlock:
+ 	spin_unlock_bh(&core->lock);
+@@ -819,6 +820,85 @@ static const struct regmap_config regmap_config = {
+ 	.disable_locking	= true,
+ };
+ 
++static void airoha_npu_release_mbox_pool(void *data)
++{
++	of_reserved_mem_device_release(data);
++}
++
++static void airoha_npu_release_mboxes(void *data)
++{
++	struct airoha_npu *npu = data;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(npu->cores); i++) {
++		struct airoha_npu_core *core = &npu->cores[i];
++
++		if (core->buf)
++			dma_free_coherent(npu->dev, NPU_MBOX_SIZE, core->buf,
++					  core->addr);
++		core->buf = NULL;
++	}
++}
++
++static int airoha_npu_init_mboxes(struct airoha_npu *npu)
++{
++	struct device *dev = npu->dev;
++	struct device_node *mem;
++	struct resource res;
++	int i, index, err;
++
++	index = of_property_match_string(dev->of_node, "memory-region-names",
++					 "mbox");
++	if (index < 0)
++		return index;
++	mem = of_parse_phandle(dev->of_node, "memory-region", index);
++	if (!mem)
++		return -EINVAL;
++	err = of_device_is_compatible(mem, "shared-dma-pool") &&
++	      of_property_read_bool(mem, "no-map") &&
++	      !of_property_read_bool(mem, "reusable") ? 0 : -EINVAL;
++	of_node_put(mem);
++	if (err)
++		return dev_err_probe(dev, err,
++				     "NPU mailbox requires a reserved coherent pool\n");
++
++	err = of_reserved_mem_region_to_resource(dev->of_node, index, &res);
++	if (err)
++		return err;
++	if (!IS_ALIGNED(res.start, PAGE_SIZE) ||
++	    !IS_ALIGNED(resource_size(&res), PAGE_SIZE) ||
++	    resource_size(&res) < ARRAY_SIZE(npu->cores) * NPU_MBOX_SIZE)
++		return -EINVAL;
++
++	err = of_reserved_mem_device_init_by_idx(dev, dev->of_node, index);
++	if (err)
++		return err;
++	err = devm_add_action_or_reset(dev, airoha_npu_release_mbox_pool, dev);
++	if (err)
++		return err;
++	err = devm_add_action_or_reset(dev, airoha_npu_release_mboxes, npu);
++	if (err)
++		return err;
++
++	for (i = 0; i < ARRAY_SIZE(npu->cores); i++) {
++		struct airoha_npu_core *core = &npu->cores[i];
++
++		core->buf = dma_alloc_coherent(dev, NPU_MBOX_SIZE, &core->addr,
++					       GFP_KERNEL);
++		if (!core->buf)
++			return -ENOMEM;
++		/* A retained first slot must survive even a module unload/reload. */
++		if (!i && core->addr != phys_to_dma(dev, res.start))
++			return dev_err_probe(dev, -EBUSY,
++					     "NPU mailbox anchor is unavailable\n");
++		if (core->addr > NPU_DMA_ADDR_MAX ||
++		    NPU_MBOX_SIZE - 1 > NPU_DMA_ADDR_MAX - core->addr)
++			return -ERANGE;
++	}
++
++	return 0;
++}
++
+ static void airoha_npu_stop_recovery(void *data)
+ {
+ 	struct airoha_npu *npu = data;
+@@ -895,14 +975,10 @@ static int airoha_npu_probe(struct platform_device *pdev)
+ 	if (err)
+ 		return err;
+ 
+-	for (i = 0; i < ARRAY_SIZE(npu->cores); i++) {
+-		struct airoha_npu_core *core = &npu->cores[i];
+-
+-		core->buf = dmam_alloc_coherent(dev, AIROHA_NPU_MBOX_SIZE,
+-						&core->addr, GFP_KERNEL);
+-		if (!core->buf)
+-			return -ENOMEM;
+-	}
++	err = airoha_npu_init_mboxes(npu);
++	if (err)
++		return dev_err_probe(dev, err,
++				     "failed to initialize NPU mailbox pool\n");
+ 
+ 	err = devm_add_action_or_reset(dev, airoha_npu_stop_recovery, npu);
+ 	if (err)

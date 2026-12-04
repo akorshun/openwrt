@@ -1,0 +1,32 @@
+From 3b33c9aa40f6aeed3ff52532b3c508ea58d61b77 Mon Sep 17 00:00:00 2001
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Fri, 7 Aug 2026 18:04:15 +0800
+Subject: [PATCH] net: airoha: npu: acknowledge only requested WLAN RX IRQ
+
+REG_IRQ_STATUS holds pending bits for both WLAN RX rings, and the mt76
+consumer writes the value returned by wlan_get_irq_status() back to this
+write-one-to-clear register. Returning the unmasked register lets one
+ring's handler clear the other ring's pending interrupt.
+
+Mask the status with NPU_IRQ_RX_MASK(q) to match per-ring interrupt
+handling in the Airoha SDK.
+
+Fixes: 03b7ca3ee5e1 ("net: airoha: npu: Add wlan irq management callbacks")
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+ drivers/net/ethernet/airoha/airoha_npu.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_npu.c b/drivers/net/ethernet/airoha/airoha_npu.c
+index fa71c9875..0ab96d91b 100644
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -610,7 +610,7 @@ static u32 airoha_npu_wlan_irq_status_get(struct airoha_npu *npu, int q)
+ 	u32 val;
+ 
+ 	regmap_read(npu->regmap, REG_IRQ_STATUS, &val);
+-	return val;
++	return val & NPU_IRQ_RX_MASK(q);
+ }
+ 
+ static void airoha_npu_wlan_irq_enable(struct airoha_npu *npu, int q)

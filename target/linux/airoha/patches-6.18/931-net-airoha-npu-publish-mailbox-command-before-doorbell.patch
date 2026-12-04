@@ -1,0 +1,36 @@
+From 442a54ee7c357c68a38c7ab0e620c21f97635cef Mon Sep 17 00:00:00 2001
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Sun, 9 Aug 2026 20:47:52 +0800
+Subject: [PATCH] net: airoha: npu: publish mailbox command before doorbell
+
+__airoha_npu_send_msg() currently increments MBQ0_CTRL2 before writing
+the command flags to MBQ0_CTRL3. Because the NPU firmware treats the
+CTRL2 producer index update as its doorbell, it can consume stale CTRL3
+contents before the host publishes the new function ID and WAIT_RSP bit.
+
+Write CTRL3 before incrementing CTRL2 so ordered MMIO writes expose the
+complete command descriptor prior to ringing the doorbell.
+
+Fixes: 23290c7bc190 ("net: airoha: Introduce Airoha NPU support")
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+ drivers/net/ethernet/airoha/airoha_npu.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_npu.c b/drivers/net/ethernet/airoha/airoha_npu.c
+index 0ab96d91b..257fda44a 100644
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -195,10 +195,10 @@ static int __airoha_npu_send_msg(struct airoha_npu *npu, int func_id,
+ 
+ 	regmap_write(npu->regmap, REG_CR_MBQ0_CTRL(0) + offset, core->addr);
+ 	regmap_write(npu->regmap, REG_CR_MBQ0_CTRL(1) + offset, len);
+-	regmap_read(npu->regmap, REG_CR_MBQ0_CTRL(2) + offset, &val);
+-	regmap_write(npu->regmap, REG_CR_MBQ0_CTRL(2) + offset, val + 1);
+ 	val = FIELD_PREP(MBOX_MSG_FUNC_ID, func_id) | MBOX_MSG_WAIT_RSP;
+ 	regmap_write(npu->regmap, REG_CR_MBQ0_CTRL(3) + offset, val);
++	regmap_read(npu->regmap, REG_CR_MBQ0_CTRL(2) + offset, &val);
++	regmap_write(npu->regmap, REG_CR_MBQ0_CTRL(2) + offset, val + 1);
+ 
+ 	ret = regmap_read_poll_timeout_atomic(npu->regmap,
+ 					      REG_CR_MBQ0_CTRL(3) + offset,

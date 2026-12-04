@@ -1,0 +1,182 @@
+From 4da60b00b0a38b856d133d6e28f7dc02b987adfd Mon Sep 17 00:00:00 2001
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Tue, 3 Nov 2026 13:41:52 +0000
+Subject: [PATCH] net: airoha: npu: quarantine unfinished mailboxes across
+ teardown
+
+A mailbox polling timeout does not cancel NPU firmware access to the
+coherent bounce buffer or prevent a late DONE write. Reusing that buffer
+or returning it to the DMA pool on driver removal risks corrupting
+in-flight firmware state or misattributing a late completion.
+
+Mark timed-out mailbox slots pending until their original MBOX_MSG_DONE
+is observed, reject new mailbox submissions and core 0 soft-restarts
+with -EBUSY while a request remains unfinished, and retain unresolved
+pool buffers (including slot 0's anchor) across driver teardown so a
+subsequent rebind cannot reuse an active mailbox slot.
+
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+ drivers/net/ethernet/airoha/airoha_npu.c  | 77 +++++++++++++++++++++--
+ include/linux/soc/airoha/airoha_offload.h |  2 +
+ 2 files changed, 75 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_npu.c b/drivers/net/ethernet/airoha/airoha_npu.c
+index 208f49e46..2d93a40ed 100644
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -166,6 +166,29 @@ struct wlan_mbox_data {
+ 	DECLARE_FLEX_ARRAY(u8, d);
+ };
+ 
++/* Caller holds core 0's mailbox lock. */
++static int airoha_npu_check_mbox(struct airoha_npu *npu)
++{
++	struct airoha_npu_core *core = &npu->cores[0];
++	u32 val;
++	int ret;
++
++	if (!core->mbox_pending)
++		return 0;
++
++	ret = regmap_read(npu->regmap, REG_CR_MBQ0_CTRL(3), &val);
++	if (ret)
++		return ret;
++	if (!(val & MBOX_MSG_DONE))
++		return -EBUSY;
++
++	/* The original blocking callback has finished using its buffer. */
++	dma_rmb();
++	core->mbox_pending = false;
++
++	return 0;
++}
++
+ static int __airoha_npu_send_msg(struct airoha_npu *npu, int func_id,
+ 				 const void *data, int len, void *reply,
+ 				 u16 reply_len)
+@@ -197,6 +220,9 @@ static int __airoha_npu_send_msg(struct airoha_npu *npu, int func_id,
+ 		ret = -EAGAIN;
+ 		goto unlock;
+ 	}
++	ret = airoha_npu_check_mbox(npu);
++	if (ret)
++		goto unlock;
+ 
+ 	memcpy(core->buf, data, len);
+ 	dma_wmb();
+@@ -212,7 +238,10 @@ static int __airoha_npu_send_msg(struct airoha_npu *npu, int func_id,
+ 					      REG_CR_MBQ0_CTRL(3) + offset,
+ 					      val, (val & MBOX_MSG_DONE),
+ 					      100, 100 * MSEC_PER_SEC);
+-	if (!ret) {
++	if (ret) {
++		/* Timeout does not cancel NPU access or its eventual DONE. */
++		core->mbox_pending = true;
++	} else {
+ 		dma_rmb();
+ 		if (FIELD_GET(MBOX_MSG_STATUS, val) != NPU_MBOX_SUCCESS)
+ 			ret = -EINVAL;
+@@ -349,6 +378,15 @@ static int airoha_npu_restart_core(struct airoha_npu *npu, int core)
+ 		spin_unlock_bh(&npu->cores[i].lock);
+ 	}
+ 
++	/* Rebooting core 0 is not a cancellation fence for its mailbox. */
++	if (!core) {
++		spin_lock_bh(&npu->cores[0].lock);
++		err = airoha_npu_check_mbox(npu);
++		spin_unlock_bh(&npu->cores[0].lock);
++		if (err)
++			goto abort;
++	}
++
+ 	err = regmap_read(npu->regmap, REG_CR_BOOT_CONFIG, &val);
+ 	if (err)
+ 		goto out;
+@@ -369,6 +407,7 @@ static int airoha_npu_restart_core(struct airoha_npu *npu, int core)
+ 
+ out:
+ 	npu->recovery_err = err;
++abort:
+ 	atomic_set(&npu->recovering, 0);
+ unlock:
+ 	mutex_unlock(&npu->recovery_lock);
+@@ -387,7 +426,15 @@ int airoha_npu_wait_recovery(struct airoha_npu *npu)
+ 	int err;
+ 
+ 	mutex_lock(&npu->recovery_lock);
+-	err = npu->stopping ? -ESHUTDOWN : npu->recovery_err;
++	if (npu->stopping) {
++		err = -ESHUTDOWN;
++	} else {
++		spin_lock_bh(&npu->cores[0].lock);
++		err = airoha_npu_check_mbox(npu);
++		spin_unlock_bh(&npu->cores[0].lock);
++		if (!err)
++			err = npu->recovery_err;
++	}
+ 	mutex_unlock(&npu->recovery_lock);
+ 
+ 	return err;
+@@ -828,16 +875,38 @@ static void airoha_npu_release_mbox_pool(void *data)
+ static void airoha_npu_release_mboxes(void *data)
+ {
+ 	struct airoha_npu *npu = data;
++	unsigned long pending = 0;
+ 	int i;
+ 
++	/* Software users and IRQ/work producers have already been drained. */
++	for (i = 0; i < ARRAY_SIZE(npu->cores); i++) {
++		struct airoha_npu_core *core = &npu->cores[i];
++
++		if (!core->buf)
++			continue;
++		spin_lock_bh(&core->lock);
++		if (!i && airoha_npu_check_mbox(npu))
++			pending |= BIT(i);
++		if (core->mbox_pending)
++			pending |= BIT(i);
++		spin_unlock_bh(&core->lock);
++	}
++
++	/* Keep the first pool slot as a persistent gate against provider rebind. */
++	if (pending)
++		pending |= BIT(0);
+ 	for (i = 0; i < ARRAY_SIZE(npu->cores); i++) {
+ 		struct airoha_npu_core *core = &npu->cores[i];
+ 
+-		if (core->buf)
++		if (core->buf && !(pending & BIT(i)))
+ 			dma_free_coherent(npu->dev, NPU_MBOX_SIZE, core->buf,
+ 					  core->addr);
+ 		core->buf = NULL;
+ 	}
++	if (pending)
++		dev_err(npu->dev,
++			"retaining NPU mailbox slots %#lx; provider rebind disabled\n",
++			pending);
+ }
+ 
+ static int airoha_npu_init_mboxes(struct airoha_npu *npu)
+@@ -907,7 +976,7 @@ static void airoha_npu_stop_recovery(void *data)
+ 	mutex_lock(&npu->recovery_lock);
+ 	WRITE_ONCE(npu->stopping, true);
+ 
+-	/* Drain mailbox requests before their buffers can be released. */
++	/* Drain CPU mailbox users before deciding whether storage can retire. */
+ 	for (i = 0; i < ARRAY_SIZE(npu->cores); i++) {
+ 		spin_lock_bh(&npu->cores[i].lock);
+ 		spin_unlock_bh(&npu->cores[i].lock);
+diff --git a/include/linux/soc/airoha/airoha_offload.h b/include/linux/soc/airoha/airoha_offload.h
+index 560311fb4..8295ca63c 100644
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -183,6 +183,8 @@ struct airoha_npu {
+ 		/* Coherent bounce buffer for mailbox cmd/rsp */
+ 		void *buf;
+ 		dma_addr_t addr;
++		/* A timed-out request owns buf until its DONE is observed. */
++		bool mbox_pending;
+ 	} cores[NPU_NUM_CORES];
+ 
+ 	int irqs[NPU_NUM_IRQ];
