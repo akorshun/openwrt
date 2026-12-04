@@ -1,0 +1,28 @@
+From e62a1eacf45fe1ca3b3b75f4a4f190acfd4577bc Mon Sep 17 00:00:00 2001
+From: Michael-CY Lee <michael-cy.lee@mediatek.com>
+Date: Thu, 16 Oct 2025 11:02:00 +0800
+Subject: [PATCH] wifi: mt76: reset channel state during scanning
+
+Reset survey channel state during scanning so automatic channel
+selection does not observe stale noise or busy-time accumulation.
+
+Signed-off-by: Michael-CY Lee <michael-cy.lee@mediatek.com>
+Signed-off-by: Shayne Chen <shayne.chen@mediatek.com>
+---
+ mac80211.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/mac80211.c b/mac80211.c
+index ee3b4f7..ae60d64 100644
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1079,7 +1079,8 @@ int __mt76_set_channel(struct mt76_phy *phy, struct cfg80211_chan_def *chandef,
+ 	if (!offchannel)
+ 		phy->main_chandef = *chandef;
+ 
+-	if (chandef->chan != phy->main_chandef.chan)
++	if (chandef->chan != phy->main_chandef.chan ||
++	    test_bit(MT76_SCANNING, &phy->state))
+ 		memset(phy->chan_state, 0, sizeof(*phy->chan_state));
+ 
+ 	ret = dev->drv->set_channel(phy);

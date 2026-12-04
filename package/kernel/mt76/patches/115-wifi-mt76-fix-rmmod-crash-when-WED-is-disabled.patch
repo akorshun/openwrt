@@ -1,0 +1,28 @@
+From d2c8baf0c30fe6175307fae082ef99e6a000ed63 Mon Sep 17 00:00:00 2001
+From: Shayne Chen <shayne.chen@mediatek.com>
+Date: Thu, 26 Feb 2026 17:01:50 +0800
+Subject: [PATCH] wifi: mt76: fix rmmod crash when WED is disabled
+
+Guard WED queue reset during DMA cleanup when WED is not active to avoid
+a crash on module unload.
+
+Fixes: 52ba3b55f441 ("wifi: mt76: Fix memory leak destroying device")
+Signed-off-by: Shayne Chen <shayne.chen@mediatek.com>
+---
+ dma.c | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/dma.c b/dma.c
+index a67880a..bfe15ad 100644
+--- a/dma.c
++++ b/dma.c
+@@ -914,8 +914,7 @@ mt76_dma_rx_cleanup(struct mt76_dev *dev, struct mt76_queue *q)
+ 		    mt76_queue_is_wed_rro(q))
+ 			continue;
+ 
+-		if (!mt76_queue_is_wed_rro_rxdmad_c(q) &&
+-		    !mt76_queue_is_wed_rro_ind(q))
++		if (!mt76_queue_is_wed_rro(q))
+ 			mt76_put_page_pool_buf(buf, false);
+ 	} while (1);
+ 

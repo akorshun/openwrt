@@ -1,0 +1,28 @@
+From 76ed1a2f2e7a075c59891ac9460808749653abfb Mon Sep 17 00:00:00 2001
+From: Jihong Min <hurryman2212@gmail.com>
+Date: Tue, 14 Jul 2026 12:00:00 +0900
+Subject: [PATCH] wifi: mt76: mt7996: advertise EHT to firmware rate control
+
+Set MODE_EHT in mt7996_mcu_sta_rate_ctrl_tlv() when a link station
+advertises EHT capability so firmware rate control explicitly enables
+EHT modes for Wi-Fi 7 peers.
+
+Signed-off-by: Jihong Min <hurryman2212@gmail.com>
+---
+ mt7996/mcu.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+index 149d3f8..2dde5fe 100644
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -2962,6 +2962,9 @@ mt7996_mcu_sta_rate_ctrl_tlv(struct sk_buff *skb, struct mt7996_dev *dev,
+ 			ra->af = le16_get_bits(link_sta->he_6ghz_capa.capa,
+ 					       IEEE80211_HE_6GHZ_CAP_MAX_AMPDU_LEN_EXP);
+ 	}
++	if (link_sta->eht_cap.has_eht)
++		ra->supp_mode |= MODE_EHT;
++
+ 	ra->sta_cap = cpu_to_le32(cap);
+ 
+ 	memset(ra->rx_rcpi, INIT_RCPI, sizeof(ra->rx_rcpi));

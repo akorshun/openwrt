@@ -1,0 +1,265 @@
+From 2781856a86d07a3050f581f4a6c0d17a6eeb791c Mon Sep 17 00:00:00 2001
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Fri, 7 Aug 2026 14:02:31 +0800
+Subject: [PATCH] wifi: mt76: finish NPU RX IRQ and queue teardown cleanly
+
+Explicitly mask and free NPU RX IRQs, disable and delete registered NPU
+NAPI instances, return queued RX buffers, destroy page pools, and wait
+an RCU grace period before releasing NPU and PPE provider references.
+
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+ mt76.h        |   8 ++++
+ mt7996/init.c |   6 ++-
+ mt7996/mmio.c |   3 ++
+ mt7996/pci.c  |   6 ++-
+ npu.c         | 107 +++++++++++++++++++++++++++++++++++++++++++-------
+ 5 files changed, 113 insertions(+), 17 deletions(-)
+
+diff --git a/mt76.h b/mt76.h
+index 4f30667..e56cbad 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -258,8 +258,11 @@ struct mt76_queue {
+ 	int ndesc;
+ 	int queued;
+ 	int buf_size;
++	int npu_irq;
+ 	bool stopped;
+ 	bool blocked;
++	bool npu_napi_registered;
++	bool npu_irq_registered;
+ 
+ 	u8 buf_offset;
+ 	u16 flags;
+@@ -1700,6 +1703,7 @@ int mt76_npu_dma_add_buf(struct mt76_phy *phy, struct mt76_queue *q,
+ 			 void *txwi_ptr);
+ bool mt76_npu_tx_queue_available(struct mt76_queue *q);
+ int mt76_npu_rx_queue_init(struct mt76_dev *dev, struct mt76_queue *q);
++void mt76_npu_rx_queues_deinit(struct mt76_dev *dev);
+ int mt76_npu_fill_rx_queue(struct mt76_dev *dev, struct mt76_queue *q);
+ void mt76_npu_queue_cleanup(struct mt76_dev *dev, struct mt76_queue *q);
+ void mt76_npu_disable_irqs(struct mt76_dev *dev);
+@@ -1739,6 +1743,10 @@ static inline int mt76_npu_fill_rx_queue(struct mt76_dev *dev,
+ 	return 0;
+ }
+ 
++static inline void mt76_npu_rx_queues_deinit(struct mt76_dev *dev)
++{
++}
++
+ static inline void mt76_npu_queue_cleanup(struct mt76_dev *dev,
+ 					  struct mt76_queue *q)
+ {
+diff --git a/mt7996/init.c b/mt7996/init.c
+index 1700e86..0e63caf 100644
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -1842,7 +1842,7 @@ error:
+ 
+ void mt7996_unregister_device(struct mt7996_dev *dev)
+ {
+-	int i;
++	int i, err;
+ 
+ 	cancel_work_sync(&dev->dump_work);
+ 	cancel_work_sync(&dev->wed_rro.work);
+@@ -1853,6 +1853,10 @@ void mt7996_unregister_device(struct mt7996_dev *dev)
+ 	mt7996_unregister_thermal(&dev->phy);
+ 	mt7996_coredump_unregister(dev);
+ 	mt76_unregister_device(&dev->mt76);
++	err = mt7996_npu_hw_stop(dev);
++	if (err)
++		dev_warn(dev->mt76.dev, "failed to stop NPU: %d\n", err);
++	mt76_npu_rx_queues_deinit(&dev->mt76);
+ 	mt7996_wed_rro_free(dev);
+ 	for (i = 0; i < ARRAY_SIZE(dev->mt76.napi); i++) {
+ 		if (dev->mt76.napi[i].dev)
+diff --git a/mt7996/mmio.c b/mt7996/mmio.c
+index 17cbdc5..1191d7b 100644
+--- a/mt7996/mmio.c
++++ b/mt7996/mmio.c
+@@ -727,6 +727,9 @@ static void mt7996_rx_poll_complete(struct mt76_dev *mdev,
+ 	if (q == MT_RXQ_NPU0 || q == MT_RXQ_NPU1) {
+ 		struct airoha_npu *npu;
+ 
++		if (!READ_ONCE(mdev->q_rx[q].npu_irq_registered))
++			return;
++
+ 		npu = rcu_dereference(mdev->mmio.npu);
+ 		if (npu)
+ 			airoha_npu_wlan_enable_irq(npu, q - MT_RXQ_NPU0);
+diff --git a/mt7996/pci.c b/mt7996/pci.c
+index deebbc8..ad75982 100644
+--- a/mt7996/pci.c
++++ b/mt7996/pci.c
+@@ -154,7 +154,7 @@ static int mt7996_pci_probe(struct pci_dev *pdev,
+ 	struct pci_dev *hif2_dev;
+ 	struct mt7996_hif *hif2;
+ 	struct mt7996_dev *dev;
+-	int irq, hif2_irq, ret;
++	int irq, hif2_irq, ret, npu_ret;
+ 	struct mt76_dev *mdev;
+ 
+ 	ret = pcim_enable_device(pdev);
+@@ -255,6 +255,10 @@ static int mt7996_pci_probe(struct pci_dev *pdev,
+ 	return 0;
+ 
+ free_hif2_irq:
++	npu_ret = mt7996_npu_hw_stop(dev);
++	if (npu_ret)
++		dev_warn(mdev->dev, "failed to stop NPU: %d\n", npu_ret);
++	mt76_npu_rx_queues_deinit(mdev);
+ 	if (dev->hif2)
+ 		devm_free_irq(mdev->dev, hif2_irq, dev);
+ free_hif2_wed_irq_vector:
+diff --git a/npu.c b/npu.c
+index 183880d..62f460e 100644
+--- a/npu.c
++++ b/npu.c
+@@ -187,6 +187,9 @@ static irqreturn_t mt76_npu_irq_handler(int irq, void *q_instance)
+ 	struct airoha_npu *npu;
+ 	u32 status;
+ 
++	if (!READ_ONCE(q->npu_irq_registered))
++		return IRQ_HANDLED;
++
+ 	rcu_read_lock();
+ 
+ 	npu = rcu_dereference(dev->mmio.npu);
+@@ -295,22 +298,44 @@ int mt76_npu_rx_queue_init(struct mt76_dev *dev, struct mt76_queue *q)
+ 	err = dev->queue_ops->alloc(dev, q, 0, size,
+ 				    MT76_NPU_RX_BUF_SIZE, 0);
+ 	if (err)
+-		goto out;
++		goto error_queue;
+ 
+ 	name = devm_kasprintf(dev->dev, GFP_KERNEL, "mt76-npu.%d", index);
+ 	if (!name) {
+ 		err = -ENOMEM;
+-		goto out;
++		goto error_queue;
+ 	}
+ 
+-	err = devm_request_irq(dev->dev, irq, mt76_npu_irq_handler,
+-			       IRQF_SHARED, name, q);
+-	if (err)
+-		goto out;
+-
+ 	netif_napi_add(dev->napi_dev, &dev->napi[qid], mt76_npu_rx_poll);
++	WRITE_ONCE(q->npu_napi_registered, true);
+ 	mt76_npu_fill_rx_queue(dev, q);
+ 	napi_enable(&dev->napi[qid]);
++
++	q->npu_irq = irq;
++	WRITE_ONCE(q->npu_irq_registered, true);
++	err = devm_request_irq(dev->dev, irq, mt76_npu_irq_handler,
++			       IRQF_SHARED, name, q);
++	if (err) {
++		WRITE_ONCE(q->npu_irq_registered, false);
++		q->npu_irq = -1;
++		goto error_queue;
++	}
++
++	goto out;
++
++error_queue:
++	if (READ_ONCE(q->npu_napi_registered)) {
++		napi_disable(&dev->napi[qid]);
++		netif_napi_del(&dev->napi[qid]);
++		WRITE_ONCE(q->npu_napi_registered, false);
++	}
++	if (q->page_pool) {
++		mt76_npu_queue_cleanup(dev, q);
++		page_pool_destroy(q->page_pool);
++		q->page_pool = NULL;
++	}
++	q->npu_irq = -1;
++	q->ndesc = 0;
+ out:
+ 	mutex_unlock(&dev->mutex);
+ 
+@@ -318,6 +343,59 @@ out:
+ }
+ EXPORT_SYMBOL_GPL(mt76_npu_rx_queue_init);
+ 
++void mt76_npu_rx_queues_deinit(struct mt76_dev *dev)
++{
++	struct airoha_npu *npu;
++	int i;
++
++	mutex_lock(&dev->mutex);
++	npu = rcu_dereference_protected(dev->mmio.npu,
++					lockdep_is_held(&dev->mutex));
++
++	for (i = MT_RXQ_NPU0; i <= MT_RXQ_NPU1; i++) {
++		struct mt76_queue *q = &dev->q_rx[i];
++		bool irq_registered, napi_registered;
++		int index = i - MT_RXQ_NPU0;
++		u32 status;
++
++		irq_registered = READ_ONCE(q->npu_irq_registered);
++		napi_registered = READ_ONCE(q->npu_napi_registered);
++		if (irq_registered) {
++			WRITE_ONCE(q->npu_irq_registered, false);
++			if (npu) {
++				status = airoha_npu_wlan_get_irq_status(npu, index);
++				airoha_npu_wlan_set_irq_status(npu, status);
++				airoha_npu_wlan_disable_irq(npu, index);
++			}
++
++			devm_free_irq(dev->dev, q->npu_irq, q);
++			q->npu_irq = -1;
++		}
++
++		if (napi_registered) {
++			napi_disable(&dev->napi[i]);
++			netif_napi_del(&dev->napi[i]);
++			WRITE_ONCE(q->npu_napi_registered, false);
++		}
++
++		/* A poll already completing can race the first IRQ mask. */
++		if (npu && (irq_registered || napi_registered)) {
++			status = airoha_npu_wlan_get_irq_status(npu, index);
++			airoha_npu_wlan_set_irq_status(npu, status);
++			airoha_npu_wlan_disable_irq(npu, index);
++		}
++
++		if (q->page_pool) {
++			mt76_npu_queue_cleanup(dev, q);
++			page_pool_destroy(q->page_pool);
++			q->page_pool = NULL;
++		}
++		q->ndesc = 0;
++	}
++	mutex_unlock(&dev->mutex);
++}
++EXPORT_SYMBOL_GPL(mt76_npu_rx_queues_deinit);
++
+ static int mt76_npu_setup_tc_block_cb(enum tc_setup_type type,
+ 				      void *type_data, void *cb_priv)
+ {
+@@ -524,16 +602,15 @@ void mt76_npu_deinit(struct mt76_dev *dev)
+ 
+ 	npu = rcu_replace_pointer(dev->mmio.npu, NULL,
+ 				  lockdep_is_held(&dev->mutex));
+-	if (npu)
+-		airoha_npu_put(npu);
+-
+ 	ppe_dev = rcu_replace_pointer(dev->mmio.ppe_dev, NULL,
+ 				      lockdep_is_held(&dev->mutex));
+-	if (ppe_dev)
+-		airoha_ppe_put_dev(ppe_dev);
+-
+ 	mutex_unlock(&dev->mutex);
++	synchronize_rcu();
++
++	dev->dma_dev = dev->dev;
+ 
+-	mt76_npu_queue_cleanup(dev, &dev->q_rx[MT_RXQ_NPU0]);
+-	mt76_npu_queue_cleanup(dev, &dev->q_rx[MT_RXQ_NPU1]);
++	if (npu)
++		airoha_npu_put(npu);
++	if (ppe_dev)
++		airoha_ppe_put_dev(ppe_dev);
+ }

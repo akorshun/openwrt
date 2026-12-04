@@ -1,0 +1,37 @@
+From fc2a5faae858e779f5af58765aea3b8a78fd623b Mon Sep 17 00:00:00 2001
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Tue, 3 Nov 2026 16:00:00 +0000
+Subject: [PATCH] wifi: mt76: mix NPU flow hash for RPS
+
+Mix the 16-bit NPU PPE flow-table index with jhash_1word() before
+calling skb_set_hash() so reciprocal_scale() distributes NPU-received
+flows across all CPUs in multi-core RPS maps while passing the original
+16-bit PPE index to airoha_ppe_check_skb().
+
+Fixes: 141a81557070 ("wifi: mt76: Introduce the NPU generic layer")
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+ npu.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/npu.c b/npu.c
+index a26d45f..7bf00c7 100644
+--- a/npu.c
++++ b/npu.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2025 AIROHA Inc
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
++#include <linux/jhash.h>
+ #include <linux/kernel.h>
+ #include <net/flow_offload.h>
+ #include <net/pkt_cls.h>
+@@ -217,7 +218,7 @@ void mt76_npu_check_ppe(struct mt76_dev *dev, struct sk_buff *skb,
+ 		goto out;
+ 
+ 	hash = FIELD_GET(NPU_RX_DMA_FOE_ID_MASK, info);
+-	skb_set_hash(skb, hash, PKT_HASH_TYPE_L4);
++	skb_set_hash(skb, jhash_1word(hash, 0), PKT_HASH_TYPE_L4);
+ 
+ 	reason = FIELD_GET(NPU_RX_DMA_CRSN_MASK, info);
+ 	if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED) {

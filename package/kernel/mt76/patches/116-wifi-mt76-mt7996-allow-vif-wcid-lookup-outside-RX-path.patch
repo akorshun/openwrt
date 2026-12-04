@@ -1,0 +1,27 @@
+From 7f0f1dd964252ba4782b773b9ebeb24bb2280305 Mon Sep 17 00:00:00 2001
+From: Michael-CY Lee <michael-cy.lee@mediatek.com>
+Date: Wed, 26 Nov 2025 17:25:30 +0800
+Subject: [PATCH] wifi: mt76: mt7996: allow vif wcid lookup outside RX path
+
+Only reject group/VIF WCIDs on the RX path so TX status reporting for
+frames sent via a STA VIF WCID (such as beacon-loss nullfunc probes) can
+still resolve the VIF WCID entry.
+
+Signed-off-by: Michael-CY Lee <michael-cy.lee@mediatek.com>
+---
+ mt7996/mac.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index efe7c4d..cbf97f5 100644
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -23,7 +23,7 @@ static struct mt76_wcid *mt7996_rx_get_wcid(struct mt7996_dev *dev,
+ 	int i;
+ 
+ 	wcid = mt76_wcid_ptr(dev, idx);
+-	if (!wcid || !wcid->sta)
++	if (!wcid || wcid == &dev->mt76.global_wcid)
+ 		return NULL;
+ 
+ 	if (!mt7996_band_valid(dev, band_idx))

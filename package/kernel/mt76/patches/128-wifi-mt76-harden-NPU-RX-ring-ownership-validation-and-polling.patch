@@ -1,0 +1,283 @@
+From 8b802aae5554dac048fe62332cba40f5764ad3fa Mon Sep 17 00:00:00 2001
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Tue, 3 Nov 2026 17:08:34 +0000
+Subject: [PATCH] wifi: mt76: harden NPU RX ring ownership, validation and
+ polling
+
+Fix NPU RX descriptor ownership and NAPI polling edge cases:
+- Preflight DONE ownership and validate packet/fragment bounds across
+  the full fragment chain before attaching page-pool buffers to an skb.
+- Keep consumed descriptors marked host-owned until replacement DMA
+  addresses are written and ordered with dma_wmb() before clearing DONE,
+  preventing the NPU lookahead check from reusing released pages.
+- Skip page-pool refill on zero-budget polls, charge dropped malformed
+  packets against the NAPI budget, and batch mt76_rx_poll_complete()
+  once per poll cycle.
+
+Fixes: 141a81557070 ("wifi: mt76: Introduce the NPU generic layer")
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+ dma.c |   9 ++++
+ npu.c | 138 ++++++++++++++++++++++++++++++++++++++++++++++++++--------
+ 2 files changed, 129 insertions(+), 18 deletions(-)
+
+diff --git a/dma.c b/dma.c
+index a2603e2..4b11af0 100644
+--- a/dma.c
++++ b/dma.c
+@@ -920,6 +920,15 @@ mt76_dma_alloc_queue(struct mt76_dev *dev, struct mt76_queue *q,
+ 		q->ndesc = 0;
+ 		return -ENOMEM;
+ 	}
++	if (mt76_queue_is_npu_rx(q)) {
++		struct airoha_npu_rx_dma_desc *desc = (void *)q->desc;
++		int i;
++
++		/* Unfilled slots must block the NPU's lookahead admission. */
++		for (i = 0; i < q->ndesc; i++)
++			WRITE_ONCE(desc[i].ctrl, NPU_RX_DMA_DESC_DONE_MASK);
++		dma_wmb();
++	}
+ 
+ 	mt76_dma_queue_magic_cnt_init(dev, q);
+ 	size = q->ndesc * sizeof(*q->entry);
+diff --git a/npu.c b/npu.c
+index 96b4dc3..a26d45f 100644
+--- a/npu.c
++++ b/npu.c
+@@ -17,10 +17,10 @@
+ 
+ int mt76_npu_fill_rx_queue(struct mt76_dev *dev, struct mt76_queue *q)
+ {
++	struct airoha_npu_rx_dma_desc *desc = (void *)q->desc;
+ 	int nframes = 0;
+ 
+-	while (q->queued < q->ndesc - 1) {
+-		struct airoha_npu_rx_dma_desc *desc = (void *)q->desc;
++	while (q->queued < q->ndesc) {
+ 		struct mt76_queue_entry *e = &q->entry[q->head];
+ 		struct page *page;
+ 		int offset;
+@@ -33,20 +33,38 @@ int mt76_npu_fill_rx_queue(struct mt76_dev *dev, struct mt76_queue *q)
+ 		page = virt_to_head_page(e->buf);
+ 		e->dma_addr[0] = page_pool_get_dma_addr(page) + offset;
+ 
+-		memset(&desc[q->head], 0, sizeof(*desc));
+-		desc[q->head].addr = e->dma_addr[0];
++		WRITE_ONCE(desc[q->head].info, 0);
++		WRITE_ONCE(desc[q->head].data, 0);
++		WRITE_ONCE(desc[q->head].addr, e->dma_addr[0]);
++		WRITE_ONCE(desc[q->head].rsv, 0);
++
++		/* Order replacements and earlier releases before this lookahead slot. */
++		dma_wmb();
++		WRITE_ONCE(desc[q->head].ctrl, 0);
+ 
+ 		q->head = (q->head + 1) % q->ndesc;
+ 		q->queued++;
+ 		nframes++;
+ 	}
+ 
++	if (nframes) {
++		dma_wmb();
++		Q_WRITE(q, dma_idx, q->head);
++	}
++
+ 	return nframes;
+ }
+ 
+ void mt76_npu_queue_cleanup(struct mt76_dev *dev, struct mt76_queue *q)
+ {
++	struct airoha_npu_rx_dma_desc *desc = (void *)q->desc;
++	int i;
++
+ 	spin_lock_bh(&q->lock);
++	/* Existing stop/drain must have quiesced DMA before freeing pages. */
++	for (i = 0; i < q->ndesc; i++)
++		WRITE_ONCE(desc[i].ctrl, NPU_RX_DMA_DESC_DONE_MASK);
++	dma_wmb();
+ 	while (q->queued > 0) {
+ 		struct mt76_queue_entry *e = &q->entry[q->tail];
+ 
+@@ -54,32 +72,99 @@ void mt76_npu_queue_cleanup(struct mt76_dev *dev, struct mt76_queue *q)
+ 					e->dma_len[0],
+ 					page_pool_get_dma_dir(q->page_pool));
+ 		mt76_put_page_pool_buf(e->buf, false);
++		e->buf = NULL;
+ 		q->tail = (q->tail + 1) % q->ndesc;
+ 		q->queued--;
+ 	}
+ 	spin_unlock_bh(&q->lock);
+ }
+ 
++static void mt76_npu_drop_rx(struct mt76_dev *dev, struct mt76_queue *q,
++			     int nframes)
++{
++	while (nframes-- > 0 && q->queued > 0) {
++		struct mt76_queue_entry *e = &q->entry[q->tail];
++
++		dma_sync_single_for_cpu(dev->dma_dev, e->dma_addr[0],
++					e->dma_len[0],
++					page_pool_get_dma_dir(q->page_pool));
++		mt76_put_page_pool_buf(e->buf, false);
++		e->buf = NULL;
++		/* Keep DONE set until refill has installed a replacement page. */
++		q->tail = (q->tail + 1) % q->ndesc;
++		q->queued--;
++	}
++}
++
+ static struct sk_buff *mt76_npu_dequeue(struct mt76_dev *dev,
+ 					struct mt76_queue *q,
+ 					u32 *info)
+ {
+ 	struct airoha_npu_rx_dma_desc *desc = (void *)q->desc;
+-	int i, nframes, index = q->tail;
++	int i, nframes, max_len, index = q->tail;
+ 	struct sk_buff *skb = NULL;
++	u32 ctrl;
+ 
+-	nframes = FIELD_GET(NPU_RX_DMA_PKT_COUNT_MASK, desc[index].info);
++	if (!q->queued)
++		return NULL;
++
++	ctrl = READ_ONCE(desc[index].ctrl);
++	if (!(ctrl & NPU_RX_DMA_DESC_DONE_MASK))
++		return NULL;
++
++	dma_rmb();
++	nframes = FIELD_GET(NPU_RX_DMA_PKT_COUNT_MASK,
++			    READ_ONCE(desc[index].info));
+ 	nframes = max_t(int, nframes, 1);
++	if (nframes > q->queued) {
++		dev_warn_ratelimited(dev->dev,
++				     "invalid NPU RX packet count %d (queued %d)\n",
++				     nframes, q->queued);
++		mt76_npu_drop_rx(dev, q, 1);
++		return NULL;
++	}
+ 
++	for (i = 1; i < nframes; i++) {
++		index = (index + 1) % q->ndesc;
++		ctrl = READ_ONCE(desc[index].ctrl);
++		if (!(ctrl & NPU_RX_DMA_DESC_DONE_MASK))
++			return NULL;
++	}
++	dma_rmb();
++
++	index = q->tail;
++	max_len = q->buf_size - SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
++	if (max_len <= 0 || nframes > 1 + MAX_SKB_FRAGS) {
++		dev_warn_ratelimited(dev->dev,
++				     "invalid NPU RX packet shape (count %d, size %d)\n",
++				     nframes, q->buf_size);
++		mt76_npu_drop_rx(dev, q, nframes);
++		return NULL;
++	}
++
++	/* Validate every producer-controlled length before transferring a page
++	 * to an skb.  A corrupt descriptor must not overrun the linear buffer or
++	 * leave a page stranded in the ring. */
+ 	for (i = 0; i < nframes; i++) {
+-		struct mt76_queue_entry *e = &q->entry[index];
+ 		int len = FIELD_GET(NPU_RX_DMA_DESC_CUR_LEN_MASK,
+-				    desc[index].ctrl);
++					READ_ONCE(desc[index].ctrl));
+ 
+-		if (!FIELD_GET(NPU_RX_DMA_DESC_DONE_MASK, desc[index].ctrl)) {
+-			dev_kfree_skb(skb);
++		if (!len || len > max_len) {
++			dev_warn_ratelimited(dev->dev,
++					     "invalid NPU RX fragment length %d (max %d)\n",
++					     len, max_len);
++			mt76_npu_drop_rx(dev, q, nframes);
+ 			return NULL;
+ 		}
++		index = (index + 1) % q->ndesc;
++	}
++
++	index = q->tail;
++
++	for (i = 0; i < nframes; i++) {
++		struct mt76_queue_entry *e = &q->entry[index];
++		int len = FIELD_GET(NPU_RX_DMA_DESC_CUR_LEN_MASK,
++				    READ_ONCE(desc[index].ctrl));
+ 
+ 		dma_sync_single_for_cpu(dev->dma_dev, e->dma_addr[0],
+ 					e->dma_len[0],
+@@ -87,8 +172,10 @@ static struct sk_buff *mt76_npu_dequeue(struct mt76_dev *dev,
+ 
+ 		if (!skb) {
+ 			skb = napi_build_skb(e->buf, q->buf_size);
+-			if (!skb)
++			if (!skb) {
++				mt76_npu_drop_rx(dev, q, nframes);
+ 				return NULL;
++			}
+ 
+ 			__skb_put(skb, len);
+ 			skb_reset_mac_header(skb);
+@@ -104,12 +191,12 @@ static struct sk_buff *mt76_npu_dequeue(struct mt76_dev *dev,
+ 						len, q->buf_size);
+ 		}
+ 
+-		*info = desc[index].info;
++		*info = READ_ONCE(desc[index].info);
++		e->buf = NULL;
+ 		index = (index + 1) % q->ndesc;
+ 	}
+ 	q->tail = index;
+ 	q->queued -= i;
+-	Q_WRITE(q, dma_idx, q->tail);
+ 
+ 	return skb;
+ }
+@@ -146,9 +233,13 @@ static int mt76_npu_rx_poll(struct napi_struct *napi, int budget)
+ {
+ 	struct mt76_dev *dev = mt76_priv(napi->dev);
+ 	enum mt76_rxq_id qid = napi - dev->napi;
++	struct mt76_queue *q = &dev->q_rx[qid];
+ 	struct airoha_npu *npu;
+ 	int done = 0;
+ 
++	if (!budget)
++		return 0;
++
+ 	rcu_read_lock();
+ 
+ 	npu = rcu_dereference(dev->mmio.npu);
+@@ -157,18 +248,29 @@ static int mt76_npu_rx_poll(struct napi_struct *napi, int budget)
+ 
+ 	while (done < budget) {
+ 		struct sk_buff *skb;
++		int queued = q->queued;
+ 		u32 info = 0;
+ 
+-		skb = mt76_npu_dequeue(dev, &dev->q_rx[qid], &info);
+-		if (!skb)
+-			break;
++		skb = mt76_npu_dequeue(dev, q, &info);
++		if (!skb) {
++			if (q->queued == queued)
++				break;
++
++			/* A dropped packet consumed descriptors. Keep polling the
++			 * completed packets behind it, but account for the work.
++			 */
++			done++;
++			continue;
++		}
+ 
+ 		dev->drv->rx_skb(dev, qid, skb, &info);
+-		mt76_rx_poll_complete(dev, qid, napi);
+ 		done++;
+ 	}
+ 
+-	mt76_npu_fill_rx_queue(dev, &dev->q_rx[qid]);
++	if (done)
++		mt76_rx_poll_complete(dev, qid, napi);
++
++	mt76_npu_fill_rx_queue(dev, q);
+ out:
+ 	if (done < budget && napi_complete(napi))
+ 		dev->drv->rx_poll_complete(dev, qid);

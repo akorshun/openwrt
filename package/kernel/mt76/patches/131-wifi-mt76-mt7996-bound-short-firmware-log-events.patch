@@ -1,0 +1,41 @@
+From d391fd53c53da3682fc392114fb8ec372a99247a Mon Sep 17 00:00:00 2001
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Sun, 11 Oct 2026 10:00:00 -0700
+Subject: [PATCH] wifi: mt76: mt7996: bound short firmware log events
+
+Include the 4-byte format header in the unified firmware log minimum
+length check and verify at least four payload bytes remain before
+reading the binary log magic.
+
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+ mt7996/debugfs.c | 2 +-
+ mt7996/mcu.c     | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/mt7996/debugfs.c b/mt7996/debugfs.c
+index 404a9fe..9b095c4 100644
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -1143,7 +1143,7 @@ void mt7996_debugfs_rx_fw_monitor(struct mt7996_dev *dev, const void *data, int
+ 
+ bool mt7996_debugfs_rx_log(struct mt7996_dev *dev, const void *data, int len)
+ {
+-	if (get_unaligned_le32(data) != FW_BIN_LOG_MAGIC)
++	if (len < 4 || get_unaligned_le32(data) != FW_BIN_LOG_MAGIC)
+ 		return false;
+ 
+ 	if (dev->relay_fwlog)
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+index 1805385..aeb7e54 100644
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -877,7 +877,7 @@ mt7996_mcu_rx_log_message(struct mt7996_dev *dev, struct sk_buff *skb)
+ 		goto out;
+ 	}
+ 
+-	if (skb->len < sizeof(*rxd) + 4 + sizeof(*tlv))
++	if (skb->len < sizeof(*rxd) + 4 + sizeof(*tlv) + 4)
+ 		return;
+ 
+ 	tlv = (struct tlv *)((char *)&rxd[1] + 4);

@@ -1,0 +1,43 @@
+From 56eff06184beafd037763c618d9ae68c602ecf97 Mon Sep 17 00:00:00 2001
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Tue, 3 Nov 2026 06:00:00 +0000
+Subject: [PATCH] wifi: mt76: mt7996: gate MCU timeout recovery on
+ initialization
+
+Only schedule full recovery on MCU message timeouts after hardware
+initialization has completed and recovery is not being stopped, avoiding
+cancelling uninitialized PHY scan workers if a patch semaphore times out
+during probe.
+
+Fixes: 07ae843cd42d ("wifi: mt76: mt7996: reset device after MCU message timeout")
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+ mt7996/mcu.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+index aeb7e54..149d3f8 100644
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -463,15 +463,20 @@ mt7996_mcu_parse_response(struct mt76_dev *mdev, int cmd,
+ 	int ret = 0;
+ 
+ 	if (!skb) {
++		unsigned long flags;
++
+ 		dev_err(mdev->dev, "Message %08x (seq %d) timeout\n",
+ 			cmd, seq);
+ 
+-		if (!test_and_set_bit(MT76_MCU_RESET, &dev->mphy.state)) {
++		spin_lock_irqsave(&dev->recovery_lock, flags);
++		if (!READ_ONCE(dev->removing) && dev->recovery.hw_init_done &&
++		    !test_and_set_bit(MT76_MCU_RESET, &dev->mphy.state)) {
+ 			dev->recovery.restart = true;
+ 			wake_up(&dev->mt76.mcu.wait);
+ 			queue_work(dev->mt76.wq, &dev->reset_work);
+ 			wake_up(&dev->reset_wait);
+ 		}
++		spin_unlock_irqrestore(&dev->recovery_lock, flags);
+ 
+ 		return -ETIMEDOUT;
+ 	}

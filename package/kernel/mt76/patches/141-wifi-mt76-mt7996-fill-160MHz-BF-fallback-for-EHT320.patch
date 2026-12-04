@@ -1,0 +1,47 @@
+From 0efedc18fd7c312fbd522a5ae4c947fadce2c9dc Mon Sep 17 00:00:00 2001
+From: Jihong Min <hurryman2212@gmail.com>
+Date: Tue, 14 Jul 2026 12:15:00 +0900
+Subject: [PATCH] wifi: mt76: mt7996: fill 160 MHz BF fallback for EHT 320
+
+Populate the 160 MHz beamforming row/column nibble alongside the 320 MHz
+nibble in mt7996_mcu_sta_bfer_eht() for 320 MHz EHT peers so firmware
+has a valid beamforming matrix fallback when sounding contracts to
+160 MHz.
+
+Signed-off-by: Jihong Min <hurryman2212@gmail.com>
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+ mt7996/mcu.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/mt7996/mcu.c b/mt7996/mcu.c
+index 2dde5fe..62c506a 100644
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -2423,6 +2423,15 @@ mt7996_mcu_sta_bfer_eht(struct ieee80211_link_sta *link_sta,
+ 		bf->ncol_gt_bw80 = nss_mcs;
+ 		break;
+ 	case IEEE80211_STA_RX_BW_320:
++		bf->nrow_gt_bw80 =
++			min_t(u8, EHT_PHY(CAP2_SOUNDING_DIM_160MHZ_MASK,
++					  ve->phy_cap_info[2]),
++			      EHT_PHY(CAP1_BEAMFORMEE_SS_160MHZ_MASK,
++				      pe->phy_cap_info[1]));
++		nss_mcs = u8_get_bits(eht_nss->bw._160.rx_tx_mcs9_max_nss,
++				      IEEE80211_EHT_MCS_NSS_RX);
++		bf->ncol_gt_bw80 = nss_mcs ? nss_mcs - 1 : 0;
++
+ 		snd_dim = EHT_PHY(CAP2_SOUNDING_DIM_320MHZ_MASK, ve->phy_cap_info[2]) +
+ 			  (EHT_PHY(CAP3_SOUNDING_DIM_320MHZ_MASK,
+ 				   ve->phy_cap_info[3]) << 1);
+@@ -2431,8 +2440,8 @@ mt7996_mcu_sta_bfer_eht(struct ieee80211_link_sta *link_sta,
+ 				      IEEE80211_EHT_MCS_NSS_RX);
+ 		nss_mcs = nss_mcs ? nss_mcs - 1 : 0;
+ 
+-		bf->nrow_gt_bw80 = min_t(u8, snd_dim, sts) << 4;
+-		bf->ncol_gt_bw80 = nss_mcs << 4;
++		bf->nrow_gt_bw80 |= min_t(u8, snd_dim, sts) << 4;
++		bf->ncol_gt_bw80 |= nss_mcs << 4;
+ 		break;
+ 	default:
+ 		break;

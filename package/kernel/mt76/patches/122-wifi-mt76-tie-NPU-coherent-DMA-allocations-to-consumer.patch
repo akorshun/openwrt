@@ -1,0 +1,147 @@
+From 5826f5f9a1b614c1940589d7a502eb8be0a343de Mon Sep 17 00:00:00 2001
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Fri, 7 Aug 2026 11:51:46 +0800
+Subject: [PATCH] wifi: mt76: tie NPU coherent DMA allocations to consumer
+ lifetime
+
+When NPU offload is active, mt76 maps DMA through the Airoha NPU
+supplier device. Register a devm release action on the Wi-Fi consumer
+instead of dmam_alloc_coherent(dma_dev) so driver reloads do not leak
+ring and TXD allocations on the supplier, and skip MT7996 NPU TXD
+allocation altogether when NPU offload is inactive.
+
+Fixes: e826923c533a ("wifi: mt76: mt7996: Store DMA mapped buffer addresses in mt7996_npu_hw_init()")
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+ dma.c        | 55 ++++++++++++++++++++++++++++++++++++++++++++++++++--
+ mt76.h       |  2 ++
+ mt7996/npu.c | 19 ++++++++++--------
+ 3 files changed, 66 insertions(+), 10 deletions(-)
+
+diff --git a/dma.c b/dma.c
+index 8723d99..c32aefa 100644
+--- a/dma.c
++++ b/dma.c
+@@ -829,6 +829,57 @@ int mt76_dma_rx_fill(struct mt76_dev *dev, struct mt76_queue *q,
+ 	return frames;
+ }
+ 
++struct mt76_dma_allocation {
++	struct device *dma_dev;
++	void *vaddr;
++	dma_addr_t dma_addr;
++	size_t size;
++};
++
++static void mt76_dma_free_coherent(void *data)
++{
++	struct mt76_dma_allocation *allocation = data;
++
++	dma_free_coherent(allocation->dma_dev, allocation->size,
++			  allocation->vaddr, allocation->dma_addr);
++	put_device(allocation->dma_dev);
++	kfree(allocation);
++}
++
++void *mt76_dma_alloc_coherent(struct mt76_dev *dev, size_t size,
++			      dma_addr_t *dma_handle, gfp_t gfp)
++{
++	struct mt76_dma_allocation *allocation;
++	int err;
++
++	if (dev->dma_dev == dev->dev)
++		return dmam_alloc_coherent(dev->dma_dev, size, dma_handle, gfp);
++
++	allocation = kmalloc(sizeof(*allocation), gfp);
++	if (!allocation)
++		return NULL;
++
++	allocation->dma_dev = get_device(dev->dma_dev);
++	allocation->size = size;
++	allocation->vaddr = dma_alloc_coherent(allocation->dma_dev, size,
++					       &allocation->dma_addr, gfp);
++	if (!allocation->vaddr) {
++		put_device(allocation->dma_dev);
++		kfree(allocation);
++		return NULL;
++	}
++
++	err = devm_add_action_or_reset(dev->dev, mt76_dma_free_coherent,
++				       allocation);
++	if (err)
++		return NULL;
++
++	*dma_handle = allocation->dma_addr;
++
++	return allocation->vaddr;
++}
++EXPORT_SYMBOL_GPL(mt76_dma_alloc_coherent);
++
+ static int
+ mt76_dma_alloc_queue(struct mt76_dev *dev, struct mt76_queue *q,
+ 		     int idx, int n_desc, int bufsize,
+@@ -854,8 +905,8 @@ mt76_dma_alloc_queue(struct mt76_dev *dev, struct mt76_queue *q,
+ 	else
+ 		size = sizeof(struct mt76_desc);
+ 
+-	q->desc = dmam_alloc_coherent(dev->dma_dev, q->ndesc * size,
+-				      &q->desc_dma, GFP_KERNEL);
++	q->desc = mt76_dma_alloc_coherent(dev, q->ndesc * size,
++					  &q->desc_dma, GFP_KERNEL);
+ 	if (!q->desc)
+ 		return -ENOMEM;
+ 
+diff --git a/mt76.h b/mt76.h
+index b57fa1d..e0cd877 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -1334,6 +1334,8 @@ int mt76_register_device(struct mt76_dev *dev, bool vht,
+ 			 struct ieee80211_rate *rates, int n_rates);
+ void mt76_unregister_device(struct mt76_dev *dev);
+ void mt76_free_device(struct mt76_dev *dev);
++void *mt76_dma_alloc_coherent(struct mt76_dev *dev, size_t size,
++			      dma_addr_t *dma_handle, gfp_t gfp);
+ void mt76_reset_device(struct mt76_dev *dev);
+ void mt76_unregister_phy(struct mt76_phy *phy);
+ 
+diff --git a/mt7996/npu.c b/mt7996/npu.c
+index 3fb9f39..48c4295 100644
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -560,6 +560,9 @@ int mt7996_npu_hw_init(struct mt7996_dev *dev)
+ {
+ 	int i, err;
+ 
++	if (!mt76_npu_device_active(&dev->mt76))
++		return 0;
++
+ 	BUILD_BUG_ON(ARRAY_SIZE(dev->npu_txd_addr) % 3);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(dev->npu_txd_addr); i += 3) {
+@@ -569,18 +572,18 @@ int mt7996_npu_hw_init(struct mt7996_dev *dev)
+ 						 : MT7996_NPU_RX_RING_SIZE / 2
+ 						 : MT7996_TX_RING_SIZE;
+ 
+-		if (!dmam_alloc_coherent(dev->mt76.dma_dev, 256 * size,
+-					 &dev->npu_txd_addr[i], GFP_KERNEL))
++		if (!mt76_dma_alloc_coherent(&dev->mt76, 256 * size,
++					     &dev->npu_txd_addr[i], GFP_KERNEL))
+ 			return -ENOMEM;
+ 
+-		if (!dmam_alloc_coherent(dev->mt76.dma_dev, 256 * size,
+-					 &dev->npu_txd_addr[i + 1],
+-					 GFP_KERNEL))
++		if (!mt76_dma_alloc_coherent(&dev->mt76, 256 * size,
++					     &dev->npu_txd_addr[i + 1],
++					     GFP_KERNEL))
+ 			return -ENOMEM;
+ 
+-		if (!dmam_alloc_coherent(dev->mt76.dma_dev, 256 * 1024,
+-					 &dev->npu_txd_addr[i + 2],
+-					 GFP_KERNEL))
++		if (!mt76_dma_alloc_coherent(&dev->mt76, 256 * 1024,
++					     &dev->npu_txd_addr[i + 2],
++					     GFP_KERNEL))
+ 			return -ENOMEM;
+ 	}
+ 
