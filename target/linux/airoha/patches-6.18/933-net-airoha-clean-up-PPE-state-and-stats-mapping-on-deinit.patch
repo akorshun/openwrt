@@ -1,0 +1,88 @@
+From 1711bc3bf678fd70f3888c06094c86ae1264e265 Mon Sep 17 00:00:00 2001
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Mon, 10 Aug 2026 09:15:00 +0800
+Subject: [PATCH] net: airoha: clean up PPE state and stats mapping on deinit
+
+Roll back NPU PPE initialization when post-init setup fails in
+airoha_ppe_offload_setup() before publishing eth->npu, and manage the
+NPU statistics SRAM mapping with explicit ioremap()/iounmap() across
+ppe_init_stats() and ppe_deinit() so repeated offload setup retries do
+not accumulate stale hardware state or devm mappings.
+
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+ drivers/net/ethernet/airoha/airoha_npu.c | 14 +++++++++-----
+ drivers/net/ethernet/airoha/airoha_ppe.c |  4 ++++
+ 2 files changed, 13 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_npu.c b/drivers/net/ethernet/airoha/airoha_npu.c
+index 332b89707..72918ba71 100644
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -380,11 +380,11 @@ static int airoha_npu_ppe_init(struct airoha_npu *npu)
+ static int airoha_npu_ppe_deinit(struct airoha_npu *npu)
+ {
+ 	struct ppe_mbox_data *ppe_data;
+-	int err;
++	int err = -ENOMEM;
+ 
+ 	ppe_data = kzalloc(sizeof(*ppe_data), GFP_KERNEL);
+ 	if (!ppe_data)
+-		return -ENOMEM;
++		goto unmap_stats;
+ 
+ 	ppe_data->func_type = NPU_OP_SET;
+ 	ppe_data->func_id = PPE_FUNC_SET_WAIT_HWNAT_DEINIT;
+@@ -393,6 +393,12 @@ static int airoha_npu_ppe_deinit(struct airoha_npu *npu)
+ 				  sizeof(*ppe_data));
+ 	kfree(ppe_data);
+ 
++unmap_stats:
++	if (npu->stats) {
++		iounmap(npu->stats);
++		npu->stats = NULL;
++	}
++
+ 	return err;
+ }
+ 
+@@ -475,9 +481,7 @@ static int airoha_npu_ppe_stats_setup(struct airoha_npu *npu,
+ 	if (err)
+ 		goto out;
+ 
+-	npu->stats = devm_ioremap(npu->dev,
+-				  ppe_data->stats_info.npu_stats_addr,
+-				  size);
++	npu->stats = ioremap(ppe_data->stats_info.npu_stats_addr, size);
+ 	if (!npu->stats)
+ 		err = -ENOMEM;
+ out:
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index e536a4dc0..230822cd1 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1453,6 +1453,7 @@ static int airoha_ppe_offload_setup(struct airoha_eth *eth)
+ 	struct airoha_npu *npu = airoha_ppe_npu_get(eth);
+ 	struct airoha_ppe *ppe = eth->ppe;
+ 	int err, ppe_num_stats_entries;
++	bool ppe_initialized = false;
+ 
+ 	if (IS_ERR(npu))
+ 		return PTR_ERR(npu);
+@@ -1460,6 +1461,7 @@ static int airoha_ppe_offload_setup(struct airoha_eth *eth)
+ 	err = npu->ops.ppe_init(npu);
+ 	if (err)
+ 		goto error_npu_put;
++	ppe_initialized = true;
+ 
+ 	/* Wait for NPU PPE configuration to complete */
+ 	err = airoha_ppe_wait_for_npu_init(eth);
+@@ -1483,6 +1485,8 @@ static int airoha_ppe_offload_setup(struct airoha_eth *eth)
+ 	return 0;
+ 
+ error_npu_put:
++	if (ppe_initialized)
++		npu->ops.ppe_deinit(npu);
+ 	airoha_npu_put(npu);
+ 
+ 	return err;

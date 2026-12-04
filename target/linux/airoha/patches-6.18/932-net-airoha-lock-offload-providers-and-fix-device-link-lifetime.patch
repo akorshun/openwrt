@@ -1,0 +1,113 @@
+From a157838e49c7afb0a6b4e1df576a0f9cb0b5d3f0 Mon Sep 17 00:00:00 2001
+From: Yanghan Ye <yyh94306@gmail.com>
+Date: Fri, 7 Aug 2026 13:57:54 +0800
+Subject: [PATCH] net: airoha: lock offload providers and fix device link
+ lifetime
+
+airoha_npu_get() and airoha_ppe_get_dev() acquire their supplier devices
+while the consumer is probing:
+
+- Switch the managed device links from DL_FLAG_AUTOREMOVE_SUPPLIER to
+  DL_FLAG_AUTOREMOVE_CONSUMER so the driver core removes them when a
+  consumer probe fails or unbinds instead of leaving stale links behind.
+- Acquire the supplier device lock with device_trylock(), verify that the
+  expected driver is bound and its PPE/NPU private data is initialized,
+  and register the consumer device link before dropping the lock.
+
+Signed-off-by: Yanghan Ye <yyh94306@gmail.com>
+---
+ drivers/net/ethernet/airoha/airoha_npu.c | 22 +++++++++++++++++++---
+ drivers/net/ethernet/airoha/airoha_ppe.c | 18 ++++++++++++++----
+ 2 files changed, 33 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_npu.c b/drivers/net/ethernet/airoha/airoha_npu.c
+index 257fda44a..332b89707 100644
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -623,6 +623,8 @@ static void airoha_npu_wlan_irq_disable(struct airoha_npu *npu, int q)
+ 	regmap_clear_bits(npu->regmap, REG_IRQ_RXDONE(q), NPU_IRQ_RX_MASK(q));
+ }
+ 
++static struct platform_driver airoha_npu_driver;
++
+ struct airoha_npu *airoha_npu_get(struct device *dev)
+ {
+ 	struct platform_device *pdev;
+@@ -648,22 +650,36 @@ struct airoha_npu *airoha_npu_get(struct device *dev)
+ 		goto error_pdev_put;
+ 	}
+ 
++	if (!device_trylock(&pdev->dev)) {
++		npu = ERR_PTR(-ENODEV);
++		goto error_module_put;
++	}
++	if (pdev->dev.driver != &airoha_npu_driver.driver ||
++	    READ_ONCE(pdev->dev.links.status) != DL_DEV_DRIVER_BOUND) {
++		npu = ERR_PTR(-ENODEV);
++		goto error_unlock;
++	}
++
+ 	npu = platform_get_drvdata(pdev);
+ 	if (!npu) {
+ 		npu = ERR_PTR(-ENODEV);
+-		goto error_module_put;
++		goto error_unlock;
+ 	}
+ 
+-	if (!device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_SUPPLIER)) {
++	if (!device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
+ 		dev_err(&pdev->dev,
+ 			"failed to create device link to consumer %s\n",
+ 			dev_name(dev));
+ 		npu = ERR_PTR(-EINVAL);
+-		goto error_module_put;
++		goto error_unlock;
+ 	}
+ 
++	device_unlock(&pdev->dev);
++
+ 	return npu;
+ 
++error_unlock:
++	device_unlock(&pdev->dev);
+ error_module_put:
+ 	module_put(THIS_MODULE);
+ error_pdev_put:
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index 1f47baeb6..e536a4dc0 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1575,19 +1575,29 @@ struct airoha_ppe_dev *airoha_ppe_get_dev(struct device *dev)
+ 		goto error_pdev_put;
+ 	}
+ 
+-	eth = platform_get_drvdata(pdev);
+-	if (!eth)
++	if (!device_trylock(&pdev->dev))
+ 		goto error_module_put;
++	if (READ_ONCE(pdev->dev.links.status) != DL_DEV_DRIVER_BOUND ||
++	    strcmp(dev_driver_string(&pdev->dev), KBUILD_MODNAME))
++		goto error_unlock;
++
++	eth = platform_get_drvdata(pdev);
++	if (!eth || !eth->ppe)
++		goto error_unlock;
+ 
+-	if (!device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_SUPPLIER)) {
++	if (!device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
+ 		dev_err(&pdev->dev,
+ 			"failed to create device link to consumer %s\n",
+ 			dev_name(dev));
+-		goto error_module_put;
++		goto error_unlock;
+ 	}
+ 
++	device_unlock(&pdev->dev);
++
+ 	return &eth->ppe->dev;
+ 
++error_unlock:
++	device_unlock(&pdev->dev);
+ error_module_put:
+ 	module_put(THIS_MODULE);
+ error_pdev_put:
