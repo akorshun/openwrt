@@ -1,0 +1,54 @@
+From f026eee74a7727a77c1fc32c9819897a516d0949 Mon Sep 17 00:00:00 2001
+From: Michael-CY Lee <michael-cy.lee@mediatek.com>
+Date: Tue, 3 Mar 2026 14:33:56 +0800
+Subject: [PATCH] wifi: cfg80211: avoid clearing per-radio RTS threshold
+ unconditionally
+
+nl80211_set_wiphy_radio() overwrites radio_cfg[radio_idx].rts_threshold
+with 0 and invokes rdev_set_wiphy_params() even when
+NL80211_ATTR_WIPHY_RTS_THRESHOLD was not supplied in the netlink
+request. Only update rts_threshold and notify the driver when changed is
+non-zero.
+
+Fixes: 264637941cf4 ("wifi: cfg80211: Add Support to Set RTS Threshold for each Radio")
+Signed-off-by: Michael-CY Lee <michael-cy.lee@mediatek.com>
+Signed-off-by: Allen Ye <allen.ye@mediatek.com>
+---
+ net/wireless/nl80211.c | 15 +++++++++------
+ 1 file changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
+index e46277b..054881e 100644
+--- a/net/wireless/nl80211.c
++++ b/net/wireless/nl80211.c
+@@ -4282,7 +4282,7 @@ static int nl80211_set_wiphy_radio(struct genl_info *info,
+ 				   int radio_idx)
+ {
+ 	u32 rts_threshold = 0, old_rts, changed = 0;
+-	int result;
++	int result = 0;
+ 
+ 	if (!rdev->ops->set_wiphy_params)
+ 		return -EOPNOTSUPP;
+@@ -4293,13 +4293,16 @@ static int nl80211_set_wiphy_radio(struct genl_info *info,
+ 		changed |= WIPHY_PARAM_RTS_THRESHOLD;
+ 	}
+ 
+-	old_rts = rdev->wiphy.radio_cfg[radio_idx].rts_threshold;
++	if (changed) {
++		old_rts = rdev->wiphy.radio_cfg[radio_idx].rts_threshold;
++		if (changed & WIPHY_PARAM_RTS_THRESHOLD)
++			rdev->wiphy.radio_cfg[radio_idx].rts_threshold = rts_threshold;
+ 
+-	rdev->wiphy.radio_cfg[radio_idx].rts_threshold = rts_threshold;
++		result = rdev_set_wiphy_params(rdev, radio_idx, changed);
+ 
+-	result = rdev_set_wiphy_params(rdev, radio_idx, changed);
+-	if (result)
+-		rdev->wiphy.radio_cfg[radio_idx].rts_threshold = old_rts;
++		if (result)
++			rdev->wiphy.radio_cfg[radio_idx].rts_threshold = old_rts;
++	}
+ 
+ 	return 0;
+ }

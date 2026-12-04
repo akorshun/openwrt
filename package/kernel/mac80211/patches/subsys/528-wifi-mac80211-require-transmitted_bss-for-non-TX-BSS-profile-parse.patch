@@ -1,0 +1,27 @@
+From d41d4a6c987b57058dbb065967ebee80c4b8b667 Mon Sep 17 00:00:00 2001
+From: Shayne Chen <shayne.chen@mediatek.com>
+Date: Wed, 16 Apr 2025 16:47:12 +0800
+Subject: [PATCH] wifi: mac80211: require transmitted_bss for non-TX BSS
+ profile parse
+
+Only search for a Multiple BSSID non-transmitted profile in
+ieee802_11_parse_elems_full() when params->bss->transmitted_bss is set.
+
+Signed-off-by: Shayne Chen <shayne.chen@mediatek.com>
+---
+ net/mac80211/parse.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/net/mac80211/parse.c b/net/mac80211/parse.c
+index c2f2f78..2022b03 100644
+--- a/net/mac80211/parse.c
++++ b/net/mac80211/parse.c
+@@ -1097,7 +1097,7 @@ ieee802_11_parse_elems_full(struct ieee80211_elems_parse_params *params)
+ 	 * In any case, we only look for one at a time, as encoded by
+ 	 * the WARN_ON above.
+ 	 */
+-	if (params->bss) {
++	if (params->bss && params->bss->transmitted_bss) {
+ 		int nontx_len =
+ 			ieee802_11_find_bssid_profile(params->start,
+ 						      params->len,

@@ -1,0 +1,27 @@
+From 47712c1f67d39e8e0f97ca01372c58c987a21deb Mon Sep 17 00:00:00 2001
+From: Shayne Chen <shayne.chen@mediatek.com>
+Date: Wed, 16 Jul 2025 20:58:16 +0800
+Subject: [PATCH] wifi: cfg80211: check link pertid pointer in
+ cfg80211_sta_set_mld_sinfo
+
+Guard against link_sinfo->pertid being NULL when accumulating per-TID
+MSDU counters across MLD links in cfg80211_sta_set_mld_sinfo().
+
+Signed-off-by: Shayne Chen <shayne.chen@mediatek.com>
+---
+ net/wireless/nl80211.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
+index 228784d..e46277b 100644
+--- a/net/wireless/nl80211.c
++++ b/net/wireless/nl80211.c
+@@ -8537,7 +8537,7 @@ static void cfg80211_sta_set_mld_sinfo(struct station_info *sinfo)
+ 		init++;
+ 
+ 		/* pertid stats accumulate for rx/tx fields */
+-		if (sinfo->pertid) {
++		if (sinfo->pertid && link_sinfo->pertid) {
+ 			sinfo->pertid->rx_msdu +=
+ 				link_sinfo->pertid->rx_msdu;
+ 			sinfo->pertid->tx_msdu +=

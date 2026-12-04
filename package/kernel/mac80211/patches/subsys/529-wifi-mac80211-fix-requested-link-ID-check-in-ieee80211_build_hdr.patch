@@ -1,0 +1,30 @@
+From 533227bd96af5ac200898a031b4cece23a13ed28 Mon Sep 17 00:00:00 2001
+From: Michael-CY Lee <michael-cy.lee@mediatek.com>
+Date: Tue, 25 Mar 2025 16:09:24 +0800
+Subject: [PATCH] wifi: mac80211: fix requested link ID check in
+ ieee80211_build_hdr
+
+When sdata is an AP interface and no MLO link was explicitly requested,
+pre_conf_link_id is IEEE80211_LINK_UNSPECIFIED while link_id is set to
+sta->deflink.link_id. Check pre_conf_link_id != IEEE80211_LINK_UNSPECIFIED
+instead of link_id != IEEE80211_LINK_UNSPECIFIED so frames without an
+explicit link request are not dropped.
+
+Signed-off-by: Michael-CY Lee <michael-cy.lee@mediatek.com>
+---
+ net/mac80211/tx.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/net/mac80211/tx.c b/net/mac80211/tx.c
+index 9d9bcc5..cffd001 100644
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -3210,7 +3210,7 @@ static struct sk_buff *ieee80211_build_hdr(struct ieee80211_sub_if_data *sdata,
+ 						IEEE80211_TX_CTRL_MLO_LINK);
+ 
+ 		if (pre_conf_link_id != link_id &&
+-		    link_id != IEEE80211_LINK_UNSPECIFIED) {
++		    pre_conf_link_id != IEEE80211_LINK_UNSPECIFIED) {
+ #ifdef CPTCFG_MAC80211_VERBOSE_DEBUG
+ 			net_info_ratelimited("%s: dropped frame to %pM with bad link ID request (%d vs. %d)\n",
+ 					     sdata->name, hdr.addr1,

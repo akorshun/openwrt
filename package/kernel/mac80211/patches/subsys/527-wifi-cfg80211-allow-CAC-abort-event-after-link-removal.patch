@@ -1,0 +1,30 @@
+From d00b339b115431c2fcec104aa2e6fbbd363dfc00 Mon Sep 17 00:00:00 2001
+From: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
+Date: Wed, 30 Oct 2024 10:49:44 +0800
+Subject: [PATCH] wifi: cfg80211: allow CAC abort event after link removal
+
+When an MLD link is torn down during initial bootup CAC before a beacon
+is configured, cfg80211_remove_link() clears wdev->valid_links prior to
+ieee80211_link_stop() emitting NL80211_RADAR_CAC_ABORTED. Skip the
+valid_links WARN_ON check in cfg80211_cac_event() for CAC abort events
+so cac_started is properly cleared without a warning.
+
+Signed-off-by: StanleyYP Wang <StanleyYP.Wang@mediatek.com>
+---
+ net/wireless/mlme.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/net/wireless/mlme.c b/net/wireless/mlme.c
+index bdbfc2c..c54385d 100644
+--- a/net/wireless/mlme.c
++++ b/net/wireless/mlme.c
+@@ -1197,7 +1197,8 @@ void cfg80211_cac_event(struct net_device *netdev,
+ 	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
+ 	unsigned long timeout;
+ 
+-	if (WARN_ON(wdev->valid_links &&
++	if (WARN_ON(event != NL80211_RADAR_CAC_ABORTED &&
++		    wdev->valid_links &&
+ 		    !(wdev->valid_links & BIT(link_id))))
+ 		return;
+ 
