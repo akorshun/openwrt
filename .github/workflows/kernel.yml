@@ -19,6 +19,7 @@ on:
       - 'target/linux/**'
     branches-ignore:
       - master
+      - main-gemtek-xr1710g-next
   workflow_dispatch:
 
 permissions:
